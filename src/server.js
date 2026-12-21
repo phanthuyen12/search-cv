@@ -1,0 +1,794 @@
+require('dotenv').config();
+const path = require('path');
+const express = require('express');
+const cors = require('cors');
+const swaggerUi = require('swagger-ui-express');
+const swaggerSpec = require('./swagger');
+const { executeXraySearch, buildXrayQuery, SUPPORTED_PLATFORMS, DEFAULT_SEARXNG_URL } = require('./xray');
+const { analyzeCandidate } = require('./analyzer');
+const store = require('./store');
+const keyStore = require('./keyStore');
+const cache = require('./cache');
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '5mb' }));
+
+// Serve Web Hub UI
+app.use(express.static(path.join(__dirname, '..', 'public')));
+
+// Swagger / OpenAPI Documentation
+app.get('/api-docs.json', (_req, res) => res.json(swaggerSpec));
+app.use(
+  '/api-docs',
+  swaggerUi.serve,
+  swaggerUi.setup(swaggerSpec, {
+    customSiteTitle: 'CV Search API — X-Ray v2 Swagger Docs',
+    swaggerOptions: {
+      persistAuthorization: true,
+      displayRequestDuration: true
+    }
+  })
+);
+
+// Middleware: Protect /api/cv/* with Client API Key (header x-api-key or ?api_key=...)
+function requireClientApiKey(req, res, next) {
+  if (req.headers['x-hub-internal'] === '1') return next();
+  const apiKey = req.headers['x-api-key'] || req.query.api_key || '';
+  const check = keyStore.validateClientKey(String(apiKey));
+  if (!check.valid) {
+    return res.status(401).json({
+      ok: false,
+      error: 'Unauthorized: Thiếu hoặc sai x-api-key. Hãy tạo Client API Key trên Hub.'
+    });
+  }
+  next();
+}
+
+function parseList(val) {
+  return String(val || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function clampInt(val, fallback, min, max) {
+  const n = parseInt(String(val ?? ''), 10);
+  if (Number.isNaN(n)) return fallback;
+  return Math.min(Math.max(n, min), max);
+}
+
+function matchesPlatformUrl(platform, url) {
+  const u = String(url || '').toLowerCase();
+  if (!u) return false;
+  switch (platform) {
+    case 'linkedin':
+      return u.includes('linkedin.com/posts/') || u.includes('linkedin.com/feed/update/') || u.includes('linkedin.com/pulse/');
+    case 'linkedin_profile':
+      return u.includes('linkedin.com/in/');
+    case 'facebook':
+      return u.includes('facebook.com/') && (u.includes('/posts/') || u.includes('/permalink/') || u.includes('/p/') || u.includes('story_fbid'));
+    case 'github':
+      return u.includes('github.com/') && !/\/(issues|pull|discussions|blob|tree)\//i.test(u);
+    case 'gdrive':
+      return u.includes('drive.google.com/file/');
+    case 'pdf':
+      return /\.pdf(\?|$)/i.test(u) || /[?&](cv|resume)=pdf/i.test(u);
+    default:
+      return true;
+  }
+}
+
+function buildFacets(candidates) {
+  const platforms = {};
+  const seniority = {};
+  let withContact = 0;
+  let withPdf = 0;
+
+  for (const c of candidates) {
+    platforms[c.platform] = (platforms[c.platform] || 0) + 1;
+    const lvl = c.seniority || 'unknown';
+    seniority[lvl] = (seniority[lvl] || 0) + 1;
+    if (c.has_contact) withContact++;
+    if (c.has_pdf) withPdf++;
+  }
+
+  return { platforms, seniority, with_contact: withContact, with_pdf: withPdf };
+}
+
+// ==================== HEALTH ====================
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'cv-search-api-xray-v2',
+    version: '2.0.0',
+    engine: 'xray-v2-searxng',
+    searxng_url: process.env.SEARXNG_URL || DEFAULT_SEARXNG_URL,
+    supported_platforms: SUPPORTED_PLATFORMS,
+    client_keys_count: keyStore.listClientKeys().length,
+    cache: cache.stats()
+  });
+});
+
+// ==================== CV SEARCH (X-RAY v2) ====================
+app.get('/api/cv/preview-query', requireClientApiKey, (req, res) => {
+  const {
+    q = 'React',
+    location = 'Ho Chi Minh',
+    platforms = SUPPORTED_PLATFORMS.join(','),
+    skills = '',
+    level = '',
+    exclude = '',
+    mode = 'broad'
+  } = req.query;
+
+  const list = parseList(platforms);
+  const queries = {};
+  for (const p of list) {
+    queries[p] = buildXrayQuery({
+      keyword: String(q),
+      location: String(location),
+      platform: p,
+      skills: parseList(skills),
+      level: String(level),
+      exclude: parseList(exclude),
+      mode: String(mode)
+    });
+  }
+  res.json({ ok: true, keyword: q, location, skills: parseList(skills), level, mode, queries });
+});
+
+app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
+  const startedAt = Date.now();
+  try {
+    const keyword = String(req.query.q || '').trim();
+    if (!keyword) {
+      return res.status(400).json({ ok: false, error: 'Thiếu tham số ?q= (ví dụ: ?q=React)' });
+    }
+
+    const location = String(req.query.location || '').trim();
+    const platforms = parseList(req.query.platforms || SUPPORTED_PLATFORMS.join(','));
+    if (platforms.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Tham số platforms không hợp lệ.' });
+    }
+
+    const skills = parseList(req.query.skills);
+    const level = String(req.query.level || '').trim().toLowerCase();
+    const exclude = parseList(req.query.exclude);
+    const mode = String(req.query.mode || 'broad').trim().toLowerCase() === 'active' ? 'active' : 'broad';
+    const freshness = String(req.query.freshness || 'any').trim();
+    const minScore = clampInt(req.query.min_score, 0, 0, 100);
+    const targetLimit = clampInt(req.query.limit, 20, 1, 10000);
+    const startPage = clampInt(req.query.page, 1, 1, 1000);
+    const sortBy = String(req.query.sort || 'score').trim().toLowerCase();
+    const hideHR = req.query.hide_hr !== 'false';
+    const hideHired = req.query.hide_hired !== 'false';
+    const hasContactOnly = req.query.has_contact === 'true';
+    const hasPdfOnly = req.query.has_pdf === 'true';
+    const onlyNew = req.query.only_new === 'true';
+    const autoSave = req.query.save === 'true';
+    const nocache = req.query.nocache === 'true';
+
+    // When has_pdf=true, prioritize PDF & Google Drive CV sources if user selected all platforms
+    const effectivePlatforms =
+      hasPdfOnly && platforms.length > 2 ? ['pdf', 'gdrive'] : platforms;
+
+    const seenIndex = store.getSeenIndex();
+    const collectedUrls = new Set();
+    const collected = [];
+    const allErrors = [];
+    let queriesUsed = {};
+    let skippedDuplicates = 0;
+    let filteredOut = 0;
+    let cachedRounds = 0;
+    let roundsRun = 0;
+    let autoRelaxedFreshness = false;
+
+    // Build progressive search strategies so the loop automatically jumps pages 1, 2, 3...
+    // and when one query runs dry on SearXNG, seamlessly expands to the next strategy until `limit` is reached!
+    const strategies = [
+      { label: 'exact', kw: keyword, loc: location, fresh: freshness, plats: effectivePlatforms }
+    ];
+    if (freshness !== 'any') {
+      strategies.push({ label: 'all_time', kw: keyword, loc: location, fresh: 'any', plats: effectivePlatforms });
+    }
+    strategies.push({ label: 'developer_variant', kw: `${keyword} developer`, loc: location, fresh: 'any', plats: effectivePlatforms });
+    strategies.push({ label: 'engineer_variant', kw: `${keyword} engineer`, loc: location, fresh: 'any', plats: effectivePlatforms });
+    if (location && location.toLowerCase() !== 'vietnam') {
+      strategies.push({ label: 'vietnam_wide', kw: keyword, loc: 'Vietnam', fresh: 'any', plats: effectivePlatforms });
+    }
+    strategies.push({ label: 'global_variant', kw: keyword, loc: '', fresh: 'any', plats: effectivePlatforms });
+
+    let maxPageReached = startPage;
+    const strategiesUsed = [];
+
+    for (const strat of strategies) {
+      if (collected.length >= targetLimit) break;
+      if (strat.label === 'all_time') autoRelaxedFreshness = true;
+      strategiesUsed.push(strat.label);
+
+      let currentPage = strat.label === 'exact' ? startPage : 1;
+      let emptyStreak = 0;
+
+      while (collected.length < targetLimit) {
+        roundsRun++;
+        if (currentPage > maxPageReached) maxPageReached = currentPage;
+
+        const raw = await executeXraySearch({
+          keyword: strat.kw,
+          location: strat.loc,
+          platforms: strat.plats,
+          freshness: strat.fresh,
+          limitPerPlatform: 15,
+          page: currentPage,
+          skills,
+          level,
+          exclude,
+          mode,
+          hasContact: hasContactOnly,
+          nocache
+        });
+
+        if (roundsRun === 1) queriesUsed = raw.queriesUsed;
+        if (raw.cached) cachedRounds++;
+
+        const roundErrors = raw.items.filter((i) => i.error);
+        if (roundErrors.length) allErrors.push(...roundErrors);
+
+        let addedThisRound = 0;
+        const validRaw = raw.items.filter((i) => !i.error && i.url);
+
+        for (const item of validRaw) {
+          if (collected.length >= targetLimit) break;
+          const normUrl = String(item.url || '').trim().split('?')[0].replace(/\/+$/, '').toLowerCase();
+          if (!normUrl || collectedUrls.has(normUrl)) continue;
+          collectedUrls.add(normUrl);
+
+          const c = analyzeCandidate(item, { keyword, skills, level, location });
+          c.is_new = !store.isDuplicate(c, seenIndex);
+
+          if (!matchesPlatformUrl(c.platform, c.url)) {
+            filteredOut++;
+            continue;
+          }
+          if ((c.score_breakdown?.relevance || 0) === 0) {
+            filteredOut++;
+            continue;
+          }
+          if (hideHR && c.is_likely_hr) {
+            filteredOut++;
+            continue;
+          }
+          if (hideHired && c.is_likely_hired) {
+            filteredOut++;
+            continue;
+          }
+          if (level && level !== 'any' && level !== 'all' && c.seniority !== level) {
+            filteredOut++;
+            continue;
+          }
+          if (hasContactOnly && !c.has_contact) {
+            filteredOut++;
+            continue;
+          }
+          if (hasPdfOnly && !c.has_pdf) {
+            filteredOut++;
+            continue;
+          }
+          if (onlyNew && !c.is_new) {
+            skippedDuplicates++;
+            continue;
+          }
+          if (c.active_score < minScore) {
+            filteredOut++;
+            continue;
+          }
+
+          collected.push(c);
+          addedThisRound++;
+        }
+
+        if (addedThisRound === 0) {
+          emptyStreak++;
+          if (emptyStreak >= 2) break;
+        } else {
+          emptyStreak = 0;
+        }
+
+        currentPage++;
+        // Gentle pacing when live-querying SearXNG to avoid triggering upstream rate-limits
+        if (!raw.cached && collected.length < targetLimit) {
+          await new Promise((r) => setTimeout(r, 700));
+        }
+      }
+    }
+
+    if (sortBy === 'relevance') {
+      collected.sort((a, b) => (b.score_breakdown?.relevance || 0) - (a.score_breakdown?.relevance || 0) || b.active_score - a.active_score);
+    } else if (sortBy === 'freshness') {
+      collected.sort((a, b) => (b.score_breakdown?.freshness || 0) - (a.score_breakdown?.freshness || 0) || b.active_score - a.active_score);
+    } else if (sortBy === 'experience') {
+      collected.sort((a, b) => (b.experience_years ?? -1) - (a.experience_years ?? -1) || b.active_score - a.active_score);
+    } else {
+      collected.sort((a, b) => b.active_score - a.active_score);
+    }
+
+    const finalResults = collected.slice(0, targetLimit);
+
+    let savedStats = null;
+    if (autoSave && finalResults.length > 0) {
+      savedStats = store.upsertMany(finalResults);
+    }
+
+    res.json({
+      ok: true,
+      took_ms: Date.now() - startedAt,
+      engine: 'xray-v2-searxng',
+      cached: cachedRounds > 0 && cachedRounds === roundsRun,
+      requested_limit: targetLimit,
+      rounds_run: roundsRun,
+      pages_scanned: `1..${maxPageReached} (${strategiesUsed.join(' → ')})`,
+      freshness: autoRelaxedFreshness ? 'any' : freshness,
+      auto_relaxed_freshness: autoRelaxedFreshness,
+      mode,
+      only_new: onlyNew,
+      skipped_duplicates: skippedDuplicates,
+      filtered_out: filteredOut,
+      total: finalResults.length,
+      facets: buildFacets(finalResults),
+      queries: queriesUsed,
+      saved: savedStats,
+      errors: allErrors.length ? allErrors.slice(0, 5) : undefined,
+      results: finalResults
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message, took_ms: Date.now() - startedAt });
+  }
+});
+
+app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
+  const startedAt = Date.now();
+  const keyword = String(req.query.q || '').trim();
+  if (!keyword) {
+    return res.status(400).json({ ok: false, error: 'Thiếu tham số ?q= (ví dụ: ?q=React)' });
+  }
+
+  const location = String(req.query.location || '').trim();
+  const platforms = parseList(req.query.platforms || SUPPORTED_PLATFORMS.join(','));
+  if (platforms.length === 0) {
+    return res.status(400).json({ ok: false, error: 'Tham số platforms không hợp lệ.' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  let aborted = false;
+  req.on('close', () => {
+    aborted = true;
+  });
+
+  const sendEvent = (event, data) => {
+    if (aborted || res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  try {
+    const skills = parseList(req.query.skills);
+    const level = String(req.query.level || '').trim().toLowerCase();
+    const exclude = parseList(req.query.exclude);
+    const mode = String(req.query.mode || 'broad').trim().toLowerCase() === 'active' ? 'active' : 'broad';
+    const freshness = String(req.query.freshness || 'any').trim();
+    const minScore = clampInt(req.query.min_score, 0, 0, 100);
+    const targetLimit = clampInt(req.query.limit, 20, 1, 10000);
+    const sortBy = String(req.query.sort || 'score').trim().toLowerCase();
+    const hideHR = req.query.hide_hr !== 'false';
+    const hideHired = req.query.hide_hired !== 'false';
+    const hasContactOnly = req.query.has_contact === 'true';
+    const hasPdfOnly = req.query.has_pdf === 'true';
+    const onlyNew = req.query.only_new === 'true';
+    const autoSave = req.query.save === 'true';
+    const nocache = req.query.nocache === 'true';
+
+    const effectivePlatforms = hasPdfOnly && platforms.length > 2 ? ['pdf', 'gdrive'] : platforms;
+
+    const seenIndex = store.getSeenIndex();
+    const collectedUrls = new Set();
+    const collected = [];
+    let skippedDuplicates = 0;
+    let filteredOut = 0;
+    let roundsRun = 0;
+
+    const strategies = [
+      { label: 'exact', kw: keyword, loc: location, fresh: freshness, plats: effectivePlatforms }
+    ];
+    if (freshness !== 'any') {
+      strategies.push({ label: 'all_time', kw: keyword, loc: location, fresh: 'any', plats: effectivePlatforms });
+    }
+    strategies.push({ label: 'developer', kw: `${keyword} developer`, loc: location, fresh: 'any', plats: effectivePlatforms });
+    strategies.push({ label: 'engineer', kw: `${keyword} engineer`, loc: location, fresh: 'any', plats: effectivePlatforms });
+    if (location && location.toLowerCase() !== 'vietnam') {
+      strategies.push({ label: 'vietnam_wide', kw: keyword, loc: 'Vietnam', fresh: 'any', plats: effectivePlatforms });
+    }
+    strategies.push({ label: 'global', kw: keyword, loc: '', fresh: 'any', plats: effectivePlatforms });
+
+    sendEvent('log', {
+      message: `Bắt đầu quét "${keyword}"${location ? ` · ${location}` : ''} · Mục tiêu: ${targetLimit} CV · Nguồn: ${effectivePlatforms.join(', ')}`
+    });
+
+    for (const strat of strategies) {
+      if (aborted || collected.length >= targetLimit) break;
+
+      let currentPage = 1;
+      let emptyStreak = 0;
+
+      while (!aborted && collected.length < targetLimit) {
+        roundsRun++;
+        sendEvent('log', {
+          message: `Vòng ${roundsRun} [${strat.label}] · Trang ${currentPage} — đang truy vấn SearXNG...`
+        });
+
+        const raw = await executeXraySearch({
+          keyword: strat.kw,
+          location: strat.loc,
+          platforms: strat.plats,
+          freshness: strat.fresh,
+          limitPerPlatform: 15,
+          page: currentPage,
+          skills,
+          level,
+          exclude,
+          mode,
+          hasContact: hasContactOnly,
+          nocache
+        });
+
+        if (aborted) break;
+
+        const batchAdded = [];
+        let roundFiltered = 0;
+        let roundDupes = 0;
+        const validRaw = raw.items.filter((i) => !i.error && i.url);
+
+        for (const item of validRaw) {
+          if (collected.length >= targetLimit) break;
+          const normUrl = String(item.url || '').trim().split('?')[0].replace(/\/+$/, '').toLowerCase();
+          if (!normUrl || collectedUrls.has(normUrl)) continue;
+          collectedUrls.add(normUrl);
+
+          const c = analyzeCandidate(item, { keyword, skills, level, location });
+          c.is_new = !store.isDuplicate(c, seenIndex);
+
+          if (!matchesPlatformUrl(c.platform, c.url) || (c.score_breakdown?.relevance || 0) === 0) {
+            filteredOut++;
+            roundFiltered++;
+            continue;
+          }
+          if ((hideHR && c.is_likely_hr) || (hideHired && c.is_likely_hired)) {
+            filteredOut++;
+            roundFiltered++;
+            continue;
+          }
+          if (level && level !== 'any' && level !== 'all' && c.seniority !== level) {
+            filteredOut++;
+            roundFiltered++;
+            continue;
+          }
+          if ((hasContactOnly && !c.has_contact) || (hasPdfOnly && !c.has_pdf) || c.active_score < minScore) {
+            filteredOut++;
+            roundFiltered++;
+            continue;
+          }
+          if (onlyNew && !c.is_new) {
+            skippedDuplicates++;
+            roundDupes++;
+            continue;
+          }
+
+          collected.push(c);
+          batchAdded.push(c);
+        }
+
+        if (autoSave && batchAdded.length > 0) {
+          store.upsertMany(batchAdded);
+        }
+
+        sendEvent('batch', {
+          added: batchAdded,
+          total: collected.length,
+          requested_limit: targetLimit,
+          rounds_run: roundsRun,
+          filtered_out: filteredOut,
+          skipped_duplicates: skippedDuplicates,
+          took_ms: Date.now() - startedAt,
+          cached: raw.cached,
+          facets: buildFacets(collected)
+        });
+
+        sendEvent('log', {
+          message: `Vòng ${roundsRun} xong: +${batchAdded.length} CV (Tổng ${collected.length}/${targetLimit}) · Lọc rác: ${roundFiltered} · Trùng: ${roundDupes}${raw.cached ? ' · Cache' : ''}${raw.providers?.apify ? ` · Apify: ${raw.providers.apify} truy vấn (key còn dùng được ${raw.apify_keys.available}/${raw.apify_keys.total})` : ''}${raw.providers?.brave ? ` · Brave: ${raw.providers.brave} truy vấn (${raw.brave_usage.used}/${raw.brave_usage.limit} tháng này)` : ''}`
+        });
+        const roundWarnings = [...(raw.warnings || []), ...raw.items.filter((i) => i.error).map((i) => i.error)];
+        if (roundWarnings.length) {
+          sendEvent('log', { message: `⚠ ${[...new Set(roundWarnings)].join(' · ')}` });
+        }
+
+        if (batchAdded.length === 0) {
+          emptyStreak++;
+          if (emptyStreak >= 2) {
+            sendEvent('log', { message: `Hết kết quả mới ở chiến lược [${strat.label}], chuyển bước tiếp theo...` });
+            break;
+          }
+        } else {
+          emptyStreak = 0;
+        }
+
+        currentPage++;
+        // Gentle pacing when live-querying SearXNG to avoid triggering upstream rate-limits
+        if (!aborted && !raw.cached && collected.length < targetLimit) {
+          await new Promise((r) => setTimeout(r, 700));
+        }
+      }
+    }
+
+    if (!aborted) {
+      if (sortBy === 'relevance') {
+        collected.sort((a, b) => (b.score_breakdown?.relevance || 0) - (a.score_breakdown?.relevance || 0) || b.active_score - a.active_score);
+      } else if (sortBy === 'freshness') {
+        collected.sort((a, b) => (b.score_breakdown?.freshness || 0) - (a.score_breakdown?.freshness || 0) || b.active_score - a.active_score);
+      } else if (sortBy === 'experience') {
+        collected.sort((a, b) => (b.experience_years ?? -1) - (a.experience_years ?? -1) || b.active_score - a.active_score);
+      } else {
+        collected.sort((a, b) => b.active_score - a.active_score);
+      }
+
+      sendEvent('done', {
+        ok: true,
+        took_ms: Date.now() - startedAt,
+        total: collected.length,
+        requested_limit: targetLimit,
+        rounds_run: roundsRun,
+        filtered_out: filteredOut,
+        skipped_duplicates: skippedDuplicates,
+        facets: buildFacets(collected),
+        results: collected
+      });
+      res.end();
+    }
+  } catch (err) {
+    sendEvent('error', { error: err.message });
+    if (!res.writableEnded) res.end();
+  }
+});
+
+app.get('/api/cv/detail', requireClientApiKey, async (req, res) => {
+  const startedAt = Date.now();
+  const targetUrl = String(req.query.url || '').trim();
+  if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+    return res.status(400).json({ ok: false, error: 'Thiếu hoặc sai tham số ?url= (cần http:// hoặc https://)' });
+  }
+
+  try {
+    const response = await fetch(targetUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,text/plain,application/pdf,*/*'
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000)
+    });
+
+    const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+    const isPdf = contentType.includes('application/pdf') || /\.pdf(\?|$)/i.test(targetUrl);
+
+    if (!response.ok) {
+      return res.json({
+        ok: true,
+        took_ms: Date.now() - startedAt,
+        url: targetUrl,
+        fetched: false,
+        is_pdf: isPdf,
+        http_status: response.status,
+        note: `Trang đích trả HTTP ${response.status} (có thể yêu cầu đăng nhập như LinkedIn/Facebook). Hãy mở link trực tiếp.`
+      });
+    }
+
+    if (isPdf) {
+      const contentLength = response.headers.get('content-length');
+      return res.json({
+        ok: true,
+        took_ms: Date.now() - startedAt,
+        url: targetUrl,
+        fetched: true,
+        is_pdf: true,
+        content_type: contentType,
+        size_bytes: contentLength ? parseInt(contentLength, 10) : null,
+        note: 'File CV PDF trực tiếp — có thể xem hoặc tải trực tiếp từ URL.'
+      });
+    }
+
+    const rawHtml = (await response.text()).slice(0, 300000);
+    const titleMatch = rawHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const metaDescMatch =
+      rawHtml.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i) ||
+      rawHtml.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i);
+
+    const cleanText = rawHtml
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const pageTitle = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
+    const pageDesc = metaDescMatch ? metaDescMatch[1].trim() : '';
+    const analyzed = analyzeCandidate({
+      title: pageTitle,
+      url: targetUrl,
+      snippet: pageDesc,
+      content: cleanText.slice(0, 12000),
+      platform: targetUrl.includes('linkedin.com')
+        ? 'linkedin'
+        : targetUrl.includes('github.com')
+          ? 'github'
+          : targetUrl.includes('facebook.com')
+            ? 'facebook'
+            : 'web'
+    });
+
+    res.json({
+      ok: true,
+      took_ms: Date.now() - startedAt,
+      url: targetUrl,
+      fetched: true,
+      is_pdf: false,
+      page_title: pageTitle,
+      page_description: pageDesc,
+      extracted: analyzed,
+      content_preview: cleanText.slice(0, 3000)
+    });
+  } catch (err) {
+    res.json({
+      ok: true,
+      took_ms: Date.now() - startedAt,
+      url: targetUrl,
+      fetched: false,
+      note: `Không đọc trực tiếp được trang (${err.message}). Hãy mở link gốc.`
+    });
+  }
+});
+
+// ==================== SAVED CV & CRM ====================
+app.post('/api/cv/ingest', requireClientApiKey, (req, res) => {
+  try {
+    const body = req.body;
+    const items = Array.isArray(body) ? body : Array.isArray(body.items) ? body.items : [body];
+    const valid = items.filter((i) => i && (i.url || i.source_url));
+    if (valid.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Payload cần có ít nhất 1 item chứa url hoặc source_url' });
+    }
+    const analyzed = valid.map((item) => analyzeCandidate(item));
+    const stats = store.upsertMany(analyzed);
+    res.json({ ok: true, ...stats, processed: analyzed });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/cv/saved', requireClientApiKey, (req, res) => {
+  const {
+    q = '',
+    platform = '',
+    level = '',
+    status = '',
+    has_contact = 'false',
+    has_pdf = 'false',
+    min_score = '0',
+    sort = 'score',
+    page = '1',
+    limit = '100'
+  } = req.query;
+
+  const data = store.querySaved({
+    q: String(q),
+    platform: String(platform),
+    level: String(level),
+    status: String(status),
+    hasContact: has_contact === 'true',
+    hasPdf: has_pdf === 'true',
+    minScore: clampInt(min_score, 0, 0, 100),
+    sort: String(sort),
+    page: clampInt(page, 1, 1, 1000),
+    limit: clampInt(limit, 100, 1, 500)
+  });
+
+  res.json({
+    ok: true,
+    total: data.items.length,
+    total_matched: data.total_matched,
+    page: data.page,
+    limit: data.limit,
+    total_pages: data.total_pages,
+    results: data.items
+  });
+});
+
+app.get('/api/cv/saved/export', requireClientApiKey, (req, res) => {
+  const {
+    q = '',
+    platform = '',
+    level = '',
+    status = '',
+    has_contact = 'false',
+    has_pdf = 'false',
+    min_score = '0',
+    sort = 'score'
+  } = req.query;
+
+  const data = store.querySaved({
+    q: String(q),
+    platform: String(platform),
+    level: String(level),
+    status: String(status),
+    hasContact: has_contact === 'true',
+    hasPdf: has_pdf === 'true',
+    minScore: clampInt(min_score, 0, 0, 100),
+    sort: String(sort),
+    page: 1,
+    limit: 500
+  });
+
+  const csv = store.toCSV(data.items);
+  const stamp = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="candidates_${stamp}.csv"`);
+  res.send(csv);
+});
+
+app.patch('/api/cv/saved/:id', requireClientApiKey, (req, res) => {
+  const updated = store.updateById(req.params.id, req.body || {});
+  if (!updated) return res.status(404).json({ ok: false, error: 'Không tìm thấy ứng viên' });
+  res.json({ ok: true, candidate: updated });
+});
+
+app.delete('/api/cv/saved/:id', requireClientApiKey, (req, res) => {
+  const removed = store.deleteById(req.params.id);
+  res.json({ ok: removed });
+});
+
+// ==================== ADMIN: CACHE & CLIENT KEYS ====================
+app.post('/api/admin/cache/clear', (_req, res) => {
+  const cleared = cache.clear();
+  res.json({ ok: true, cleared });
+});
+
+app.get('/api/admin/client-keys', (_req, res) => {
+  res.json({ ok: true, keys: keyStore.listClientKeys() });
+});
+
+app.post('/api/admin/client-keys', (req, res) => {
+  const created = keyStore.createClientKey(req.body?.name || 'External App');
+  res.json({ ok: true, key: created });
+});
+
+app.patch('/api/admin/client-keys/:id', (req, res) => {
+  const updated = keyStore.toggleClientKey(req.params.id, req.body?.active);
+  if (!updated) return res.status(404).json({ ok: false, error: 'Không tìm thấy key' });
+  res.json({ ok: true, key: updated });
+});
+
+app.delete('/api/admin/client-keys/:id', (req, res) => {
+  res.json({ ok: keyStore.deleteClientKey(req.params.id) });
+});
+
+const PORT = process.env.PORT || 3099;
+app.listen(PORT, () => {
+  console.log(`🚀 CV Search API (X-Ray v2 / SearXNG) đang chạy tại http://localhost:${PORT}`);
+  console.log(`📖 Swagger UI: http://localhost:${PORT}/api-docs`);
+});

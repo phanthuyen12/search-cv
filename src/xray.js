@@ -1,0 +1,649 @@
+/**
+ * X-Ray Search Engine v2 (Powered by Self-Hosted SearXNG)
+ * - Parallel multi-platform & multi-page fetching
+ * - Smart Boolean query builder with VN location & seniority expansion
+ * - In-Memory TTL Cache & intra-batch URL deduplication
+ */
+const fs = require('fs');
+const path = require('path');
+const cache = require('./cache');
+
+const REQUEST_TIMEOUT_MS = parseInt(process.env.SEARCH_TIMEOUT_MS || '15000', 10);
+const CACHE_TTL_MS = parseInt(process.env.SEARCH_CACHE_TTL_MS || String(15 * 60 * 1000), 10);
+const DEFAULT_SEARXNG_URL = (process.env.SEARXNG_URL || 'http://localhost:8888').replace(/\/+$/, '');
+
+const FRESHNESS_MAP = {
+  day: { searxTimeRange: 'day' },
+  '3days': { searxTimeRange: 'week' },
+  week: { searxTimeRange: 'week' },
+  month: { searxTimeRange: 'month' },
+  '3months': { searxTimeRange: 'year' },
+  any: { searxTimeRange: '' }
+};
+
+const NEGATIVE_HR_TERMS = '-"tuyển dụng" -"cần tuyển" -"we are hiring"';
+const SEEKER_INTENT_VI_EN = '("tìm việc" OR "rải CV" OR "open to work" OR "looking for")';
+
+const LOCATION_SYNONYMS = {
+  'ho chi minh': '("Ho Chi Minh" OR "HCMC")',
+  hcm: '("Ho Chi Minh" OR "HCMC")',
+  hcmc: '("Ho Chi Minh" OR "HCMC")',
+  tphcm: '("Ho Chi Minh" OR "HCMC")',
+  'tp.hcm': '("Ho Chi Minh" OR "HCMC")',
+  'sai gon': '("Ho Chi Minh" OR "HCMC")',
+  saigon: '("Ho Chi Minh" OR "HCMC")',
+  'ha noi': '("Ha Noi" OR "Hanoi")',
+  hanoi: '("Ha Noi" OR "Hanoi")',
+  hn: '("Ha Noi" OR "Hanoi")',
+  'da nang': '("Da Nang" OR "Đà Nẵng")',
+  danang: '("Da Nang" OR "Đà Nẵng")',
+  'can tho': '("Can Tho" OR "Cần Thơ")',
+  'hai phong': '("Hai Phong" OR "Hải Phòng")',
+  'binh duong': '("Binh Duong" OR "Bình Dương")',
+  remote: '("remote" OR "WFH")',
+  wfh: '("remote" OR "WFH")'
+};
+
+const SENIORITY_SYNONYMS = {
+  intern: '("intern" OR "thực tập")',
+  fresher: '("fresher" OR "mới ra trường" OR "graduate")',
+  junior: '("junior" OR "1 năm" OR "2 năm")',
+  middle: '("middle" OR "mid-level" OR "2 năm" OR "3 năm")',
+  senior: '("senior" OR "5 năm" OR "4+ years" OR "trưởng nhóm")',
+  lead: '("lead" OR "tech lead" OR "team lead" OR "principal" OR "manager")'
+};
+
+const SUPPORTED_PLATFORMS = [
+  'linkedin',
+  'linkedin_profile',
+  'facebook',
+  'github',
+  'pdf',
+  'gdrive',
+  'portfolio'
+];
+
+function stripAccents(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D');
+}
+
+function buildKeywordClause(keyword) {
+  const raw = String(keyword || '').trim();
+  if (!raw) return '';
+  if (/\b(OR|AND)\b|["()]/.test(raw)) return raw;
+  if (raw.includes(',')) {
+    return raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => `"${s}"`)
+      .join(' ');
+  }
+  return `"${raw}"`;
+}
+
+function buildLocationClause(location) {
+  const raw = String(location || '').trim();
+  if (!raw) return '';
+  const norm = stripAccents(raw).toLowerCase().replace(/\s+/g, ' ');
+  return LOCATION_SYNONYMS[norm] || `"${raw}"`;
+}
+
+function buildSkillsClause(skills) {
+  const list = Array.isArray(skills)
+    ? skills
+    : String(skills || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  if (list.length === 0) return '';
+  if (list.length <= 2) return list.map((s) => `"${s}"`).join(' ');
+  return `(${list.slice(0, 6).map((s) => `"${s}"`).join(' OR ')})`;
+}
+
+function buildLevelClause(level) {
+  const norm = String(level || '').trim().toLowerCase();
+  if (!norm || norm === 'any' || norm === 'all') return '';
+  return SENIORITY_SYNONYMS[norm] || `"${level.trim()}"`;
+}
+
+function buildExcludeClause(exclude) {
+  const list = Array.isArray(exclude)
+    ? exclude
+    : String(exclude || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  if (list.length === 0) return '';
+  return list.map((term) => `-"${term.replace(/"/g, '')}"`).join(' ');
+}
+
+function buildXrayQuery({
+  keyword,
+  location = '',
+  platform = 'linkedin_profile',
+  skills = [],
+  level = '',
+  exclude = [],
+  mode = 'broad',
+  hasContact = false
+}) {
+  const kw = buildKeywordClause(keyword);
+  const loc = buildLocationClause(location);
+  const sk = buildSkillsClause(skills);
+  const lvl = buildLevelClause(level);
+  const neg = buildExcludeClause(exclude);
+  const contactClause = hasContact ? '("@gmail.com" OR "09" OR "03" OR "08")' : '';
+  const isBroad = String(mode || 'broad').toLowerCase() === 'broad';
+  const hrFilter = isBroad ? '' : NEGATIVE_HR_TERMS;
+
+  let base = '';
+  switch (platform) {
+    case 'linkedin':
+      base = isBroad
+        ? `site:linkedin.com/posts/ ${kw} ${sk} ${lvl} ${loc} ("CV" OR "Resume" OR "open to work")`
+        : `site:linkedin.com/posts/ ${kw} ${sk} ${lvl} ${loc} ${SEEKER_INTENT_VI_EN} ${hrFilter}`;
+      break;
+    case 'linkedin_profile':
+      base = isBroad
+        ? `site:linkedin.com/in/ ${kw} ${sk} ${lvl} ${loc}`
+        : `site:linkedin.com/in/ ${kw} ${sk} ${lvl} ${loc} ("open to work" OR "seeking" OR "tìm việc") ${hrFilter}`;
+      break;
+    case 'facebook':
+      base = isBroad
+        ? `site:facebook.com/groups/ ${kw} ${sk} ${lvl} ${loc} ("CV" OR "kinh nghiệm" OR "ứng tuyển")`
+        : `site:facebook.com/groups/ ${kw} ${sk} ${lvl} ${loc} ${SEEKER_INTENT_VI_EN} ${hrFilter}`;
+      break;
+    case 'github':
+      base = isBroad
+        ? `site:github.com ${kw} ${sk} ${loc}`
+        : `site:github.com ${kw} ${sk} ${loc} ("resume" OR "CV" OR "open to work" OR "portfolio")`;
+      break;
+    case 'pdf':
+      base = `filetype:pdf ("CV" OR "Resume" OR "Curriculum Vitae") ${kw} ${sk} ${loc} ${hrFilter}`;
+      break;
+    case 'gdrive':
+      base = `site:drive.google.com/file/d/ ("CV" OR "Resume" OR "Curriculum Vitae") ${kw} ${sk} ${loc} ${hrFilter}`;
+      break;
+    case 'portfolio':
+      base = `(site:behance.net OR site:dribbble.com OR site:notion.site OR site:read.cv) ${kw} ${sk} ${lvl} ${loc}`;
+      break;
+    default:
+      base = `${kw} ${sk} ${lvl} ${loc} ${isBroad ? '' : SEEKER_INTENT_VI_EN} ${hrFilter}`;
+  }
+
+  return `${base} ${contactClause} ${neg}`.replace(/\s+/g, ' ').trim();
+}
+
+function normalizeUrlForDedup(url) {
+  return String(url || '').trim().split('?')[0].replace(/\/+$/, '').toLowerCase();
+}
+
+async function fetchSearXNGPage(baseUrl, query, { searxTimeRange, pageno, hl }) {
+  const params = new URLSearchParams({
+    q: query,
+    format: 'json',
+    pageno: String(pageno),
+    language: hl || 'vi'
+  });
+  if (searxTimeRange) params.set('time_range', searxTimeRange);
+
+  const res = await fetch(`${baseUrl}/search?${params.toString()}`, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  });
+
+  if (!res.ok) {
+    const txt = await res.text();
+    const err = new Error(`SearXNG ${res.status}: ${txt.slice(0, 140)}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const data = await res.json();
+  return (data.results || [])
+    .filter((item) => /^https?:\/\/[a-z0-9.-]+\.[a-z]{2,}/i.test(String(item.url || '')))
+    .map((item) => ({
+      title: item.title || '',
+      url: item.url || '',
+      snippet: item.content || '',
+      date: item.publishedDate || null
+    }));
+}
+
+async function callSearXNG(query, { freshness = 'month', num = 25, page = 1, hl = 'vi' } = {}) {
+  const f = FRESHNESS_MAP[freshness] || FRESHNESS_MAP.month;
+  const baseUrl = (process.env.SEARXNG_URL || DEFAULT_SEARXNG_URL).replace(/\/+$/, '');
+  const startPage = Math.max(page, 1);
+
+  const pagesToFetch = num > 30 ? 3 : num > 15 ? 2 : 1;
+  const pageNumbers = Array.from({ length: pagesToFetch }, (_, i) => startPage + i);
+
+  const settled = await Promise.allSettled(
+    pageNumbers.map((pageno) =>
+      fetchSearXNGPage(baseUrl, query, { searxTimeRange: f.searxTimeRange, pageno, hl })
+    )
+  );
+
+  const seen = new Set();
+  const merged = [];
+  let firstError = null;
+
+  for (const r of settled) {
+    if (r.status === 'rejected') {
+      if (!firstError) firstError = r.reason;
+      continue;
+    }
+    for (const item of r.value) {
+      const norm = normalizeUrlForDedup(item.url);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        merged.push(item);
+      }
+    }
+  }
+
+  if (merged.length === 0 && firstError) throw firstError;
+  return merged.slice(0, num);
+}
+
+/* ------------------------------------------------------------------ */
+/* Brave Search API provider                                           */
+/* ------------------------------------------------------------------ */
+const BRAVE_ENDPOINT = 'https://api.search.brave.com/res/v1/web/search';
+const BRAVE_MAX_COUNT = 20; // Brave returns at most 20 results per request
+const BRAVE_MAX_OFFSET = 9; // Brave accepts offset 0..9 (page index)
+const BRAVE_FRESHNESS = { day: 'pd', '3days': 'pw', week: 'pw', month: 'pm', '3months': 'py' };
+const BRAVE_USAGE_FILE = path.join(__dirname, '..', 'data', 'brave_usage.json');
+
+const braveKey = () => String(process.env.BRAVE_API_KEY || '').trim();
+const braveMonthlyLimit = () => parseInt(process.env.BRAVE_MONTHLY_LIMIT || '900', 10);
+const searchProvider = () => {
+  const p = String(process.env.SEARCH_PROVIDER || 'auto').trim().toLowerCase();
+  return ['auto', 'searxng', 'brave', 'apify'].includes(p) ? p : 'auto';
+};
+const fallbackMinResults = () => parseInt(process.env.BRAVE_FALLBACK_MIN_RESULTS || '3', 10);
+
+function currentMonth() {
+  return new Date().toISOString().slice(0, 7);
+}
+
+function readBraveUsage() {
+  try {
+    const data = JSON.parse(fs.readFileSync(BRAVE_USAGE_FILE, 'utf8'));
+    if (data && data.month === currentMonth()) return data;
+  } catch (_) {
+    /* missing or corrupt file: start fresh */
+  }
+  return { month: currentMonth(), count: 0 };
+}
+
+function writeBraveUsage(usage) {
+  fs.mkdirSync(path.dirname(BRAVE_USAGE_FILE), { recursive: true });
+  const tmp = `${BRAVE_USAGE_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(usage, null, 2), 'utf8');
+  fs.renameSync(tmp, BRAVE_USAGE_FILE);
+}
+
+function getBraveUsage() {
+  const usage = readBraveUsage();
+  return { month: usage.month, used: usage.count, limit: braveMonthlyLimit(), enabled: Boolean(braveKey()) };
+}
+
+/** Reserve one Brave request against the monthly cap. Returns false when the cap is reached. */
+function reserveBraveRequest() {
+  const usage = readBraveUsage();
+  if (usage.count >= braveMonthlyLimit()) return false;
+  usage.count++;
+  writeBraveUsage(usage);
+  return true;
+}
+
+async function callBrave(query, { freshness = 'month', page = 1 } = {}) {
+  const key = braveKey();
+  if (!key) throw new Error('Brave: chưa cấu hình BRAVE_API_KEY');
+
+  const offset = Math.max(page, 1) - 1;
+  if (offset > BRAVE_MAX_OFFSET) return []; // Brave cannot page deeper than 10 pages
+
+  if (!reserveBraveRequest()) {
+    throw new Error(`Brave: đã dùng hết giới hạn ${braveMonthlyLimit()} lượt/tháng (BRAVE_MONTHLY_LIMIT)`);
+  }
+
+  const params = new URLSearchParams({ q: query, count: String(BRAVE_MAX_COUNT), offset: String(offset) });
+  if (BRAVE_FRESHNESS[freshness]) params.set('freshness', BRAVE_FRESHNESS[freshness]);
+
+  const res = await fetch(`${BRAVE_ENDPOINT}?${params.toString()}`, {
+    headers: { Accept: 'application/json', 'X-Subscription-Token': key },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  });
+
+  if (!res.ok) {
+    const txt = await res.text();
+    const err = new Error(`Brave ${res.status}: ${txt.slice(0, 140)}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const data = await res.json();
+  return (data.web?.results || [])
+    .filter((item) => /^https?:\/\/[a-z0-9.-]+\.[a-z]{2,}/i.test(String(item.url || '')))
+    .map((item) => ({
+      title: item.title || '',
+      url: item.url || '',
+      snippet: [item.description, ...(item.extra_snippets || [])].filter(Boolean).join(' '),
+      date: item.page_age || null
+    }));
+}
+
+/* ------------------------------------------------------------------ */
+/* Apify Google Search provider (actor igolaizola/google-search-scraper)
+/* Keys come from APIFY_KEYS_FILE (one key per line) and rotate round-robin.
+/* A key that runs out of credit is parked for APIFY_KEY_COOLDOWN_HOURS;
+/* an invalid key is parked until it is removed from the file.          */
+/* ------------------------------------------------------------------ */
+const crypto = require('crypto');
+
+const APIFY_ACTOR_ID = process.env.APIFY_ACTOR_ID || 'kJU4EugkmrVcGRoMm';
+const APIFY_STATE_FILE = path.join(__dirname, '..', 'data', 'apify_keys_state.json');
+const APIFY_TIME_RANGE = { day: 'day', '3days': 'week', week: 'week', month: 'month', '3months': 'year' };
+const APIFY_PAGE_SIZE = 20; // slice size served per "page" from one actor run
+
+const apifyKeysFile = () =>
+  path.resolve(path.join(__dirname, '..'), process.env.APIFY_KEYS_FILE || 'apikeydify.txt');
+const apifyMaxItems = () => Math.max(10, parseInt(process.env.APIFY_MAX_ITEMS || '50', 10));
+const apifyTimeoutMs = () => parseInt(process.env.APIFY_TIMEOUT_MS || '120000', 10);
+const apifyCooldownMs = () => parseFloat(process.env.APIFY_KEY_COOLDOWN_HOURS || '24') * 3600 * 1000;
+
+let apifyCursor = 0;
+const apifyRuns = new Map(); // in-flight runs, so parallel pages of one query share a single run
+
+const keyId = (key) => crypto.createHash('sha256').update(key).digest('hex').slice(0, 12);
+
+function readApifyKeys() {
+  try {
+    return [...new Set(
+      fs.readFileSync(apifyKeysFile(), 'utf8')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('#'))
+    )];
+  } catch (_) {
+    return [];
+  }
+}
+
+function readApifyState() {
+  try {
+    return JSON.parse(fs.readFileSync(APIFY_STATE_FILE, 'utf8')) || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function writeApifyState(state) {
+  fs.mkdirSync(path.dirname(APIFY_STATE_FILE), { recursive: true });
+  const tmp = `${APIFY_STATE_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
+  fs.renameSync(tmp, APIFY_STATE_FILE);
+}
+
+function updateKeyState(key, patch) {
+  const state = readApifyState();
+  const id = keyId(key);
+  state[id] = { ...(state[id] || {}), ...patch, updatedAt: new Date().toISOString() };
+  writeApifyState(state);
+}
+
+function isKeyAvailable(entry) {
+  if (!entry) return true;
+  if (entry.status === 'invalid') return false;
+  if (entry.status === 'exhausted') return Date.now() >= (entry.retryAt || 0);
+  return true;
+}
+
+function getApifyStatus() {
+  const keys = readApifyKeys();
+  const state = readApifyState();
+  const available = keys.filter((k) => isKeyAvailable(state[keyId(k)])).length;
+  return { total: keys.length, available, exhausted: keys.length - available };
+}
+
+/** Classify an Apify error response: 'invalid' | 'exhausted' | 'transient' */
+function classifyApifyError(status, body) {
+  const t = `${body?.error?.type || ''} ${body?.error?.message || ''}`.toLowerCase();
+  if (status === 401 || /token-not-valid|user-or-token-not-found|invalid token/.test(t)) return 'invalid';
+  if (status === 402 || /usage|credit|limit-reached|not-enough|payment|insufficient|platform-feature-disabled/.test(t)) {
+    return 'exhausted';
+  }
+  if (status === 403 && !/rate/.test(t)) return 'exhausted';
+  return 'transient';
+}
+
+async function runApifyActor(query, freshness) {
+  const keys = readApifyKeys();
+  if (!keys.length) throw new Error(`Apify: không có key trong ${path.basename(apifyKeysFile())}`);
+
+  const input = {
+    query,
+    maxItems: apifyMaxItems(),
+    country: process.env.APIFY_COUNTRY || 'vn',
+    language: process.env.APIFY_LANGUAGE || 'vi',
+    timeRange: APIFY_TIME_RANGE[freshness] || ''
+  };
+  const params = new URLSearchParams({ format: 'json', clean: 'true' });
+  if (process.env.APIFY_MAX_CHARGE_USD) params.set('maxTotalChargeUsd', process.env.APIFY_MAX_CHARGE_USD);
+  const url = `https://api.apify.com/v2/acts/${APIFY_ACTOR_ID}/run-sync-get-dataset-items?${params.toString()}`;
+
+  const errors = [];
+  for (let attempt = 0; attempt < keys.length; attempt++) {
+    const key = keys[(apifyCursor + attempt) % keys.length];
+    if (!isKeyAvailable(readApifyState()[keyId(key)])) continue;
+
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+        body: JSON.stringify(input),
+        signal: AbortSignal.timeout(apifyTimeoutMs())
+      });
+    } catch (err) {
+      errors.push(`key#${keyId(key).slice(0, 6)}: ${err.message}`);
+      continue;
+    }
+
+    if (res.ok) {
+      apifyCursor = (apifyCursor + attempt + 1) % keys.length; // round-robin: next call starts at the next key
+      updateKeyState(key, { status: 'ok', lastUsedAt: new Date().toISOString() });
+      const data = await res.json();
+      return (Array.isArray(data) ? data : [])
+        .map((item) => ({
+          title: item.title || '',
+          url: item.url || item.link || '',
+          snippet: item.description || item.snippet || item.content || '',
+          date: item.date || item.publishedDate || null
+        }))
+        .filter((item) => /^https?:\/\/[a-z0-9.-]+\.[a-z]{2,}/i.test(item.url));
+    }
+
+    let body = null;
+    try {
+      body = await res.json();
+    } catch (_) {
+      /* non-JSON error body */
+    }
+    const kind = classifyApifyError(res.status, body);
+    const reason = body?.error?.message || body?.error?.type || `HTTP ${res.status}`;
+    if (kind === 'invalid') updateKeyState(key, { status: 'invalid', reason });
+    if (kind === 'exhausted') updateKeyState(key, { status: 'exhausted', reason, retryAt: Date.now() + apifyCooldownMs() });
+    errors.push(`key#${keyId(key).slice(0, 6)} ${kind}: ${String(reason).slice(0, 100)}`);
+  }
+
+  throw new Error(`Apify: không còn key dùng được (${errors.join(' | ') || 'tất cả key đang tạm khoá'})`);
+}
+
+async function callApify(query, { freshness = 'month', page = 1 } = {}) {
+  const runKey = JSON.stringify({ apify: query, freshness });
+  let all = cache.get(runKey);
+  if (!all) {
+    if (!apifyRuns.has(runKey)) {
+      apifyRuns.set(runKey, runApifyActor(query, freshness).finally(() => apifyRuns.delete(runKey)));
+    }
+    all = await apifyRuns.get(runKey);
+    cache.set(runKey, all, Math.max(CACHE_TTL_MS, 60 * 60 * 1000));
+  }
+  const start = (Math.max(page, 1) - 1) * APIFY_PAGE_SIZE;
+  return all.slice(start, start + APIFY_PAGE_SIZE);
+}
+
+/* ------------------------------------------------------------------ */
+/* Provider routing                                                     */
+/* SEARCH_PROVIDER = auto | searxng | brave | apify                     */
+/* auto: SearXNG first, then each provider in SEARCH_FALLBACK_ORDER     */
+/*       (default "apify,brave") while results < BRAVE_FALLBACK_MIN_RESULTS */
+/* ------------------------------------------------------------------ */
+const PROVIDERS = {
+  searxng: { enabled: () => true, call: (q, o) => callSearXNG(q, o) },
+  apify: { enabled: () => readApifyKeys().length > 0, call: (q, o) => callApify(q, o) },
+  brave: { enabled: () => Boolean(braveKey()), call: (q, o) => callBrave(q, o) }
+};
+
+function providerChain() {
+  const mode = searchProvider();
+  if (mode !== 'auto') return [mode];
+  const order = String(process.env.SEARCH_FALLBACK_ORDER || 'apify,brave')
+    .split(',')
+    .map((p) => p.trim().toLowerCase())
+    .filter((p) => PROVIDERS[p] && p !== 'searxng');
+  return ['searxng', ...new Set(order)];
+}
+
+async function searchWithProviders(query, { freshness, num, page }) {
+  const chain = providerChain();
+  const minResults = fallbackMinResults();
+  const seen = new Set();
+  const merged = [];
+  const used = [];
+  const errors = [];
+
+  for (const name of chain) {
+    if (chain.length > 1 && merged.length >= minResults) break;
+    const provider = PROVIDERS[name];
+    if (!provider.enabled()) {
+      if (chain.length === 1) throw new Error(`${name}: chưa cấu hình key`);
+      continue;
+    }
+    try {
+      const items = await provider.call(query, { freshness, num, page });
+      used.push(name);
+      for (const item of items) {
+        const norm = normalizeUrlForDedup(item.url);
+        if (norm && seen.has(norm)) continue;
+        if (norm) seen.add(norm);
+        merged.push(item);
+      }
+    } catch (err) {
+      errors.push(err.message);
+    }
+  }
+
+  if (!merged.length && errors.length) throw new Error(errors.join(' | '));
+  return { items: merged, provider: used.join('+') || chain[0], warning: errors.join(' | ') || undefined };
+}
+
+async function executeXraySearch({
+  keyword,
+  location = '',
+  platforms = SUPPORTED_PLATFORMS,
+  freshness = 'month',
+  limitPerPlatform = 25,
+  page = 1,
+  skills = [],
+  level = '',
+  exclude = [],
+  mode = 'broad',
+  hasContact = false,
+  nocache = false
+}) {
+  const uniquePlatforms = [...new Set(platforms.filter(Boolean))];
+  const queriesUsed = {};
+  const providerStats = { searxng: 0, apify: 0, brave: 0 };
+  const warnings = [];
+  let cachedCount = 0;
+
+  const settled = await Promise.all(
+    uniquePlatforms.map(async (platform) => {
+      const query = buildXrayQuery({ keyword, location, platform, skills, level, exclude, mode, hasContact });
+      queriesUsed[platform] = query;
+
+      const cacheKey = JSON.stringify({ q: query, freshness, num: limitPerPlatform, page });
+      if (!nocache) {
+        const hit = cache.get(cacheKey);
+        if (hit) {
+          cachedCount++;
+          return hit.map((item) => ({ ...item, platform }));
+        }
+      }
+
+      try {
+        const { items, provider, warning } = await searchWithProviders(query, { freshness, num: limitPerPlatform, page });
+        for (const name of provider.split('+')) {
+          if (name in providerStats) providerStats[name]++;
+        }
+        if (warning) warnings.push(warning);
+        // Only cache non-empty results so temporary engine rate-limits never poison the cache
+        if (items.length >= 2) {
+          cache.set(cacheKey, items, CACHE_TTL_MS);
+        }
+        return items.map((item) => ({ ...item, platform }));
+      } catch (err) {
+        return [{ error: err.message, platform }];
+      }
+    })
+  );
+
+  const seenUrls = new Set();
+  const allRaw = [];
+  for (const group of settled) {
+    for (const item of group) {
+      if (item.error) {
+        allRaw.push(item);
+        continue;
+      }
+      const normUrl = normalizeUrlForDedup(item.url);
+      if (normUrl && seenUrls.has(normUrl)) continue;
+      if (normUrl) seenUrls.add(normUrl);
+      allRaw.push(item);
+    }
+  }
+
+  return {
+    engine: 'xray-v2-searxng',
+    cached: cachedCount > 0 && cachedCount === uniquePlatforms.length,
+    cached_platforms: cachedCount,
+    queriesUsed,
+    providers: providerStats,
+    warnings: [...new Set(warnings)],
+    brave_usage: getBraveUsage(),
+    apify_keys: getApifyStatus(),
+    items: allRaw
+  };
+}
+
+module.exports = {
+  getBraveUsage,
+  getApifyStatus,
+  SUPPORTED_PLATFORMS,
+  FRESHNESS_MAP,
+  DEFAULT_SEARXNG_URL,
+  buildXrayQuery,
+  executeXraySearch,
+  stripAccents
+};

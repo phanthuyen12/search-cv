@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="vi">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CV Search Hub — X-Ray v2</title>
+  <link rel="stylesheet" href="style.css?v=3" />
+</head>
+
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">CV</div>
+        <div>
+          <div class="brand-name">CV Search Hub</div>
+          <div class="brand-sub">X-Ray v2 · SearXNG</div>
+        </div>
+      </div>
+
+      <div class="health-box">
+        <div class="health-row">
+          <span>Trạng thái</span>
+          <b id="st-online" class="status-dot">Đang kết nối</b>
+        </div>
+        <div class="health-row">
+          <span>Engine</span>
+          <b id="st-engine">xray-v2</b>
+        </div>
+        <div class="health-row">
+          <span>Client Keys</span>
+          <b id="st-ckeys">0</b>
+        </div>
+        <div class="health-row">
+          <span>Cache Hit</span>
+          <b id="st-cache">0%</b>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="search">Tìm kiếm CV</button>
+        <button class="nav-btn" data-tab="saved">Kho CV đã lưu</button>
+        <button class="nav-btn" data-tab="ckeys">API Keys đối tác</button>
+      </nav>
+
+      <div class="nav-footer">
+        <a class="nav-btn" href="/api-docs" target="_blank"><span>Swagger API Docs</span><span>↗</span></a>
+        <a class="nav-btn" href="/api-docs.json" target="_blank"><span>OpenAPI JSON</span><span>↗</span></a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- TAB 1: SEARCH CV -->
+      <section class="tab-pane active" id="tab-search">
+        <div class="page-header">
+          <div>
+            <h1>Tìm kiếm ứng viên</h1>
+            <div class="page-sub">Quét song song đa nền tảng qua X-Ray v2 và tự động lặp lọc tới khi đủ số lượng yêu
+              cầu.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="search-primary-row">
+            <input type="text" id="s-q" class="inp" placeholder="Vị trí / Từ khóa (vd: React, Backend, Sales...)"
+              value="React" />
+            <input type="text" id="s-skills" class="inp" placeholder="Kỹ năng bổ sung (vd: TypeScript, PHP, Node.js)" />
+            <input type="text" id="s-loc" class="inp" placeholder="Khu vực (Ho Chi Minh, Ha Noi, Remote)"
+              value="Ho Chi Minh" />
+            <div class="row-gap" style="gap:6px;flex-wrap:nowrap;">
+              <button id="btn-run-search" class="btn btn-primary" style="flex:1;">Tìm ứng viên</button>
+              <button id="btn-stop-search" class="btn btn-danger" style="display:none;padding:8px 14px;font-size:13px;">Dừng</button>
+            </div>
+          </div>
+
+          <div class="search-filters-row">
+            <select id="s-plat" class="inp" title="Nguồn tìm kiếm">
+              <option value="linkedin,linkedin_profile,facebook,github,pdf,gdrive,portfolio" selected>Tất cả 7 nguồn
+              </option>
+              <option value="linkedin_profile,github,pdf,gdrive">Profile &amp; CV (LI + GH + PDF + Drive)</option>
+              <option value="linkedin,linkedin_profile">LinkedIn Posts + Profiles</option>
+              <option value="pdf,gdrive">File CV trực tiếp (PDF + Drive)</option>
+              <option value="github,portfolio">GitHub + Portfolio</option>
+              <option value="linkedin_profile">Chỉ LinkedIn Profile</option>
+              <option value="github">Chỉ GitHub</option>
+              <option value="facebook">Chỉ Facebook</option>
+              <option value="pdf">Chỉ PDF CV</option>
+            </select>
+
+            <select id="s-level" class="inp" title="Cấp bậc">
+              <option value="">Tất cả cấp bậc</option>
+              <option value="intern">Intern / Thực tập</option>
+              <option value="fresher">Fresher</option>
+              <option value="junior">Junior (1-2 năm)</option>
+              <option value="middle">Middle (2-4 năm)</option>
+              <option value="senior">Senior (4+ năm)</option>
+              <option value="lead">Lead / Manager</option>
+            </select>
+
+            <select id="s-fresh" class="inp" title="Thời gian">
+              <option value="any" selected>Mọi thời điểm</option>
+              <option value="day">24 giờ qua</option>
+              <option value="3days">3 ngày qua</option>
+              <option value="week">7 ngày qua</option>
+              <option value="month">30 ngày qua</option>
+              <option value="3months">3 tháng qua</option>
+            </select>
+
+            <select id="s-mode" class="inp" title="Chế độ tìm">
+              <option value="broad" selected>Mở rộng (Nhiều CV)</option>
+              <option value="active">Chỉ bài đang tìm việc</option>
+            </select>
+
+            <input type="text" id="s-exclude" class="inp" placeholder="Loại trừ (vd: intern, freelance)" />
+          </div>
+
+          <div class="search-toolbar">
+            <div class="toolbar-group">
+              <label class="num-pill">
+                Số CV muốn nhận:
+                <input type="number" id="s-limit" class="inp inp-sm" value="20" min="1" style="width:78px;" />
+              </label>
+              <select id="s-sort" class="inp inp-sm">
+                <option value="score" selected>Xếp: Điểm cao nhất</option>
+                <option value="relevance">Xếp: Khớp nhất</option>
+                <option value="freshness">Xếp: Mới nhất</option>
+                <option value="experience">Xếp: Kinh nghiệm</option>
+              </select>
+              <label class="toggle-pill"><input type="checkbox" id="s-onlynew" checked /> Chỉ người mới</label>
+              <label class="toggle-pill"><input type="checkbox" id="s-contact" /> Có Email/SĐT</label>
+              <label class="toggle-pill"><input type="checkbox" id="s-haspdf" /> Có file PDF</label>
+              <label class="toggle-pill"><input type="checkbox" id="s-save" checked /> Tự lưu DB</label>
+            </div>
+
+            <div class="toolbar-group">
+              <button id="btn-clear-cache" class="btn btn-ghost">Xóa Cache</button>
+              <button id="btn-preview-query" class="btn btn-ghost">Xem Query</button>
+            </div>
+          </div>
+
+          <pre id="query-preview-box" class="code-box"
+            style="display:none; margin-top:12px; white-space:pre-wrap;"></pre>
+        </div>
+
+        <div id="live-log-wrap" class="log-panel" style="display:none;">
+          <div class="log-header">
+            <span id="live-log-status">Tiến trình quét</span>
+            <button id="btn-toggle-log" class="btn btn-ghost" style="padding:3px 8px;font-size:11.5px;">Ẩn log</button>
+          </div>
+          <div id="live-log-body" class="log-body"></div>
+        </div>
+
+        <div id="stats-strip" class="stats-strip" style="display:none;">
+          <div id="search-meta" class="meta-summary"></div>
+          <div id="facet-chips" class="facet-chips"></div>
+        </div>
+
+        <div class="card table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th style="width:74px;">Điểm</th>
+                <th style="width:150px;">Nguồn / Cấp bậc</th>
+                <th>Ứng viên &amp; Kỹ năng</th>
+                <th style="width:205px;">Liên hệ</th>
+                <th style="width:125px;">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="search-tbody">
+              <tr>
+                <td colspan="5" class="empty">
+                  Nhập vị trí hoặc kỹ năng rồi bấm <b>Tìm ứng viên</b> (hoặc nhấn <b>Enter</b>).
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 2: SAVED CVS -->
+      <section class="tab-pane" id="tab-saved">
+        <div class="page-header">
+          <div>
+            <h1>Kho CV đã lưu</h1>
+            <div class="page-sub">Tìm kiếm không dấu, cập nhật trạng thái phỏng vấn và xuất file CSV chuẩn Excel.</div>
+          </div>
+          <button id="btn-export-csv" class="btn btn-primary">Xuất CSV</button>
+        </div>
+
+        <div class="card row-gap">
+          <input type="text" id="sv-q" class="inp" style="flex:1;min-width:220px;"
+            placeholder="Tìm không dấu theo tên, kỹ năng, email, SĐT..." />
+          <select id="sv-level" class="inp" style="max-width:160px;">
+            <option value="">Mọi cấp bậc</option>
+            <option value="intern">Intern</option>
+            <option value="fresher">Fresher</option>
+            <option value="junior">Junior</option>
+            <option value="middle">Middle</option>
+            <option value="senior">Senior</option>
+            <option value="lead">Lead</option>
+          </select>
+          <select id="sv-status" class="inp" style="max-width:160px;">
+            <option value="">Mọi trạng thái</option>
+            <option value="new">Mới</option>
+            <option value="contacted">Đã liên hệ</option>
+            <option value="interview">Phỏng vấn</option>
+            <option value="hired">Đã tuyển</option>
+            <option value="rejected">Loại</option>
+          </select>
+          <label class="toggle-pill"><input type="checkbox" id="sv-contact" /> Có liên hệ</label>
+          <label class="toggle-pill"><input type="checkbox" id="sv-haspdf" /> Có file PDF</label>
+          <button id="btn-load-saved" class="btn btn-ghost">Lọc</button>
+        </div>
+
+        <div class="card table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th style="width:74px;">Điểm</th>
+                <th style="width:145px;">Nguồn / Level</th>
+                <th>Ứng viên &amp; Kỹ năng</th>
+                <th style="width:195px;">Liên hệ</th>
+                <th style="width:135px;">Pipeline</th>
+                <th style="width:130px;">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="saved-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 3: CLIENT API KEYS -->
+      <section class="tab-pane" id="tab-ckeys">
+        <div class="page-header">
+          <div>
+            <h1>API Keys đối tác</h1>
+            <div class="page-sub">Cấp khóa <code>x-api-key</code> cho CRM, Extension hoặc hệ thống ngoài gọi vào API.
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row-gap" style="margin-bottom:12px;">
+            <input type="text" id="ck-name" class="inp" style="max-width:360px;"
+              placeholder="Tên đối tác / App (vd: CRM Tuyển Dụng)" />
+            <button id="btn-create-ckey" class="btn btn-primary">Tạo API Key mới</button>
+          </div>
+          <div class="code-box" id="curl-example">
+            curl -H "x-api-key: YOUR_API_KEY"
+            "http://localhost:3099/api/cv/search?q=React&location=Ho+Chi+Minh&limit=20&save=true"
+          </div>
+        </div>
+
+        <div class="card table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>Tên đối tác</th>
+                <th>API Key</th>
+                <th>Lượt gọi</th>
+                <th>Lần cuối</th>
+                <th>Trạng thái</th>
+                <th>Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="ckeys-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- SLIDE-OVER CANDIDATE DETAIL DRAWER -->
+  <div id="detail-drawer" class="drawer-backdrop">
+    <div class="drawer-panel">
+      <div class="drawer-header">
+        <div style="min-width:0;">
+          <h3 id="dm-title"
+            style="font-size:16px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Chi tiết
+            ứng viên</h3>
+          <div id="dm-sub" class="sub-meta" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+        </div>
+        <button id="dm-close" class="btn btn-ghost">Đóng</button>
+      </div>
+      <div id="dm-body" class="drawer-body"></div>
+      <div class="drawer-footer">
+        <button id="dm-fetch-btn" class="btn btn-primary">Đọc sâu từ trang gốc</button>
+        <a id="dm-open-link" href="#" target="_blank" class="btn btn-ghost">Mở link gốc ↗</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST CONTAINER -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="app.js?v=3"></script>
+</body>
+
+</html>

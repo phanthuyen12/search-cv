@@ -1,0 +1,21 @@
+# --- Secrets: never commit ---
+.env
+.env.*
+!.env.example
+apikeydify.txt
+brave-api-key-*.json
+
+# --- Runtime state (contains key status / usage / client keys) ---
+data/apify_keys_state.json
+data/brave_usage.json
+data/client_keys.json
+data/provider_keys.json
+data/*.tmp
+
+# --- Candidate data (personal information of candidates) ---
+data/candidates.json
+
+# --- Dependencies & OS files ---
+node_modules/
+.DS_Store
+*.log
