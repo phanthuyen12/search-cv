@@ -9,10 +9,39 @@ const { analyzeCandidate } = require('./analyzer');
 const store = require('./store');
 const keyStore = require('./keyStore');
 const cache = require('./cache');
+const auth = require('./auth');
 
 const app = express();
+// Trust X-Forwarded-* only from a reverse proxy on this machine (nginx / Cloudflare tunnel)
+app.set('trust proxy', 'loopback');
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
+
+// ==================== AUTH (Hub login) ====================
+app.post('/api/auth/login', (req, res) => {
+  const { username = '', password = '' } = req.body || {};
+  const result = auth.checkLogin(req, String(username), String(password));
+  if (!result.ok) return res.status(result.status).json({ ok: false, error: result.error });
+  auth.setSessionCookie(req, res, String(username));
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  auth.clearSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const session = auth.getSession(req);
+  res.json({ ok: true, logged_in: Boolean(session), username: session?.u || null });
+});
+
+// Everything outside /api/ (Web Hub UI, Swagger) requires login, except the login page itself
+const PUBLIC_PATHS = new Set(['/login.html', '/style.css', '/favicon.ico']);
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api/') || PUBLIC_PATHS.has(req.path)) return next();
+  return auth.requireSessionPage(req, res, next);
+});
 
 // Serve Web Hub UI
 app.use(express.static(path.join(__dirname, '..', 'public')));
@@ -31,12 +60,13 @@ app.use(
   })
 );
 
-// Middleware: Protect /api/cv/* with Client API Key (header x-api-key or ?api_key=...)
+// Middleware: Protect /api/cv/* — logged-in Hub session, or a real Client API Key
+// (header x-api-key or ?api_key=...). There is no "open" mode: with no keys created, only the Hub can call.
 function requireClientApiKey(req, res, next) {
-  if (req.headers['x-hub-internal'] === '1') return next();
+  if (auth.getSession(req)) return next();
   const apiKey = req.headers['x-api-key'] || req.query.api_key || '';
-  const check = keyStore.validateClientKey(String(apiKey));
-  if (!check.valid) {
+  const check = apiKey ? keyStore.validateClientKey(String(apiKey)) : { valid: false };
+  if (!check.valid || !check.client) {
     return res.status(401).json({
       ok: false,
       error: 'Unauthorized: Thiếu hoặc sai x-api-key. Hãy tạo Client API Key trên Hub.'
@@ -763,32 +793,35 @@ app.delete('/api/cv/saved/:id', requireClientApiKey, (req, res) => {
 });
 
 // ==================== ADMIN: CACHE & CLIENT KEYS ====================
-app.post('/api/admin/cache/clear', (_req, res) => {
+app.post('/api/admin/cache/clear', auth.requireSession, (_req, res) => {
   const cleared = cache.clear();
   res.json({ ok: true, cleared });
 });
 
-app.get('/api/admin/client-keys', (_req, res) => {
+app.get('/api/admin/client-keys', auth.requireSession, (_req, res) => {
   res.json({ ok: true, keys: keyStore.listClientKeys() });
 });
 
-app.post('/api/admin/client-keys', (req, res) => {
+app.post('/api/admin/client-keys', auth.requireSession, (req, res) => {
   const created = keyStore.createClientKey(req.body?.name || 'External App');
   res.json({ ok: true, key: created });
 });
 
-app.patch('/api/admin/client-keys/:id', (req, res) => {
+app.patch('/api/admin/client-keys/:id', auth.requireSession, (req, res) => {
   const updated = keyStore.toggleClientKey(req.params.id, req.body?.active);
   if (!updated) return res.status(404).json({ ok: false, error: 'Không tìm thấy key' });
   res.json({ ok: true, key: updated });
 });
 
-app.delete('/api/admin/client-keys/:id', (req, res) => {
+app.delete('/api/admin/client-keys/:id', auth.requireSession, (req, res) => {
   res.json({ ok: keyStore.deleteClientKey(req.params.id) });
 });
 
 const PORT = process.env.PORT || 3099;
 app.listen(PORT, () => {
+  if (!auth.isConfigured()) {
+    console.warn('⚠️  Chưa cấu hình HUB_USERNAME / HUB_PASSWORD / SESSION_SECRET (>=32 ký tự) trong .env — không ai đăng nhập được Hub.');
+  }
   console.log(`🚀 CV Search API (X-Ray v2 / SearXNG) đang chạy tại http://localhost:${PORT}`);
   console.log(`📖 Swagger UI: http://localhost:${PORT}/api-docs`);
 });

@@ -1,4 +1,9 @@
-const HEADERS = { 'Content-Type': 'application/json', 'x-hub-internal': '1' };
+const HEADERS = { 'Content-Type': 'application/json' };
+
+// Session expired or not logged in -> back to the login page
+function redirectToLogin() {
+  window.location.href = `/login.html?next=${encodeURIComponent(window.location.pathname + window.location.hash)}`;
+}
 let lastSearchResults = [];
 let activePlatformFilter = 'all';
 let lastSavedResults = [];
@@ -43,6 +48,10 @@ window.copyText = async (text) => {
 
 async function api(url, opts = {}) {
   const res = await fetch(url, { ...opts, headers: { ...HEADERS, ...(opts.headers || {}) } });
+  if (res.status === 401) {
+    redirectToLogin();
+    throw new Error('Phiên đăng nhập đã hết hạn');
+  }
   const data = await res.json();
   if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
@@ -302,9 +311,12 @@ async function runSearch() {
   try {
     const qs = collectSearchParams();
     const res = await fetch(`/api/cv/search-stream?${qs.toString()}`, {
-      headers: { 'x-hub-internal': '1' },
       signal: controller.signal
     });
+    if (res.status === 401) {
+      redirectToLogin();
+      throw new Error('Phiên đăng nhập đã hết hạn');
+    }
 
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
@@ -518,7 +530,8 @@ document.getElementById('sv-q').addEventListener('keydown', (e) => {
 
 document.getElementById('btn-export-csv').addEventListener('click', async () => {
   const qs = collectSavedParams();
-  const res = await fetch(`/api/cv/saved/export?${qs.toString()}`, { headers: { 'x-hub-internal': '1' } });
+  const res = await fetch(`/api/cv/saved/export?${qs.toString()}`);
+  if (res.status === 401) return redirectToLogin();
   const blob = await res.blob();
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -663,3 +676,8 @@ document.getElementById('dm-fetch-btn').addEventListener('click', async () => {
 });
 
 loadHealth();
+
+document.getElementById('btn-logout')?.addEventListener('click', async () => {
+  await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+  window.location.href = '/login.html';
+});

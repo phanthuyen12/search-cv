@@ -10,9 +10,9 @@ docker compose up -d
 # 2. Chạy API Server
 npm start
 ```
-- **Web Hub UI:** `http://localhost:3099`
-- **Swagger UI (OpenAPI 3.0):** `http://localhost:3099/api-docs`
-- **OpenAPI JSON:** `http://localhost:3099/api-docs.json`
+- **Web Hub UI:** `https://uat-autopost.tnicorporation.com`
+- **Swagger UI (OpenAPI 3.0):** `https://uat-autopost.tnicorporation.com/api-docs`
+- **OpenAPI JSON:** `https://uat-autopost.tnicorporation.com/api-docs.json`
 
 ## 2. Các API Endpoint chính
 - `GET /api/health` — Kiểm tra trạng thái API, SearXNG & Cache
