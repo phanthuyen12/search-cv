@@ -19,3 +19,6 @@ data/candidates.json
 node_modules/
 .DS_Store
 *.log
+
+# PM2 logs
+logs/
