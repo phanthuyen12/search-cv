@@ -63,12 +63,26 @@ const store = require('./store');
 const keyStore = require('./keyStore');
 const cache = require('./cache');
 const auth = require('./auth');
+const { requestLogger } = require('./requestLogger');
 
 const app = express();
 // Trust X-Forwarded-* only from a reverse proxy on this machine (nginx / Cloudflare tunnel)
 app.set('trust proxy', 'loopback');
 app.use(cors());
+// Log calls to /api/* (REQUEST_LOG=true in .env). Registered before express.json so calls with
+// malformed JSON are logged too; the body is read when the response finishes, after parsing.
+app.use(requestLogger);
 app.use(express.json({ limit: '5mb' }));
+// Malformed / oversized JSON body -> clear JSON error (instead of Express's HTML page)
+app.use((err, _req, res, next) => {
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({ ok: false, error: `Body không phải JSON hợp lệ: ${err.message}` });
+  }
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ ok: false, error: 'Body quá lớn (tối đa 5mb)' });
+  }
+  next(err);
+});
 
 // ==================== AUTH (Hub login) ====================
 app.post('/api/auth/login', (req, res) => {
@@ -125,6 +139,7 @@ function requireClientApiKey(req, res, next) {
       error: 'Unauthorized: Thiếu hoặc sai x-api-key. Hãy tạo Client API Key trên Hub.'
     });
   }
+  req.clientName = check.client.name; // shown in the request log
   next();
 }
 
