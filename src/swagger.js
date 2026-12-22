@@ -115,9 +115,9 @@ const swaggerSpec = {
             name: 'platforms',
             in: 'query',
             schema: { type: 'string', default: DEFAULT_PLATFORMS },
-            description: `Nền tảng quét (mặc định tất cả 7 nguồn): ${DEFAULT_PLATFORMS}`
+            description: `Nền tảng quét (mặc định tất cả 8 nguồn): ${DEFAULT_PLATFORMS}. portfolio/personal_web loại trừ LinkedIn, Facebook và trang tuyển dụng`
           },
-          { name: 'freshness', in: 'query', schema: { type: 'string', enum: ['any', 'day', '3days', 'week', 'month', '3months'], default: 'any' } },
+          { name: 'freshness', in: 'query', schema: { type: 'string', enum: ['any', 'day', '3days', 'week', 'month', '3months', '6months', 'year'], default: 'any' }, description: 'Chỉ lấy trang mới trong khoảng này (Google: after:YYYY-MM-DD). Hết kết quả mới thì mới mở rộng sang mọi thời điểm' },
           { name: 'sort', in: 'query', schema: { type: 'string', enum: ['score', 'relevance', 'freshness', 'experience'], default: 'score' } },
           { name: 'min_score', in: 'query', schema: { type: 'integer', default: 0, minimum: 0, maximum: 100 } },
           { name: 'has_contact', in: 'query', schema: { type: 'boolean', default: false }, description: 'Chỉ lấy ứng viên có Email hoặc SĐT' },
@@ -127,8 +127,11 @@ const swaggerSpec = {
           { name: 'only_new', in: 'query', schema: { type: 'boolean', default: false }, description: 'Bỏ qua ứng viên đã có trong kho lưu' },
           { name: 'save', in: 'query', schema: { type: 'boolean', default: false }, description: 'Tự động lưu kết quả vào DB' },
           { name: 'page', in: 'query', schema: { type: 'integer', default: 1, minimum: 1 }, description: 'Trang bắt đầu quét' },
-          { name: 'limit', in: 'query', schema: { type: 'integer', default: 20, minimum: 1 }, description: 'Số lượng ứng viên sạch muốn nhận — không giới hạn số vòng, tự lặp trang & lọc tới khi đủ hoặc hết nguồn' },
-          { name: 'nocache', in: 'query', schema: { type: 'boolean', default: false }, description: 'Bỏ qua Search Cache' }
+          { name: 'limit', in: 'query', schema: { type: 'integer', default: 20, minimum: 1 }, description: 'Số lượng ứng viên sạch muốn nhận — dừng khi đủ hoặc đã quét max_pages trang' },
+          { name: 'max_pages', in: 'query', schema: { type: 'integer', default: 6, minimum: 1, maximum: 50 }, description: 'Số trang tối đa quét mỗi lần gọi (mặc định 6, đổi bằng SEARCH_MAX_PAGES)' },
+          { name: 'cursor', in: 'query', schema: { type: 'string', example: '0:7' }, description: 'Tìm thêm: truyền next_cursor của lần gọi trước để quét tiếp (has_more=false là đã hết)' },
+          { name: 'nocache', in: 'query', schema: { type: 'boolean', default: false }, description: 'Bỏ qua Search Cache' },
+          { name: 'verify', in: 'query', schema: { type: 'boolean', default: true }, description: 'Mở thử từng link: bỏ link chết / sai nội dung / Drive khoá quyền. Mỗi kết quả có link_check.status (ok, ok_file, login_required, unverified)' }
         ],
         responses: {
           200: {

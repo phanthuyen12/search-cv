@@ -4,8 +4,61 @@ const express = require('express');
 const cors = require('cors');
 const swaggerUi = require('swagger-ui-express');
 const swaggerSpec = require('./swagger');
-const { executeXraySearch, buildXrayQuery, SUPPORTED_PLATFORMS, DEFAULT_SEARXNG_URL } = require('./xray');
+const { executeXraySearch, buildXrayQuery, SUPPORTED_PLATFORMS, DEFAULT_SEARXNG_URL, isPersonalPageUrl } = require('./xray');
+
+// Pages scanned per request before stopping; the UI's "Tìm thêm" button continues from next_cursor.
+const DEFAULT_MAX_PAGES = parseInt(process.env.SEARCH_MAX_PAGES || '6', 10);
+
+/**
+ * Search strategies in order. The chosen time window is kept for every variant so recent results
+ * come first; only the last strategy drops it ("all_time"), once everything recent is used up.
+ */
+function buildStrategies({ keyword, location, freshness, platforms }) {
+  const list = [
+    { label: 'exact', kw: keyword, loc: location, fresh: freshness },
+    { label: 'developer', kw: `${keyword} developer`, loc: location, fresh: freshness },
+    { label: 'engineer', kw: `${keyword} engineer`, loc: location, fresh: freshness }
+  ];
+  if (location && location.toLowerCase() !== 'vietnam') {
+    list.push({ label: 'vietnam_wide', kw: keyword, loc: 'Vietnam', fresh: freshness });
+  }
+  list.push({ label: 'global', kw: keyword, loc: '', fresh: freshness });
+  if (freshness !== 'any') {
+    list.push({ label: 'all_time', kw: keyword, loc: location, fresh: 'any' });
+  }
+  return list.map((st) => ({ ...st, plats: platforms }));
+}
+
+/** cursor "strategyIndex:page" -> { si, page } */
+function parseCursor(raw, fallbackPage = 1) {
+  const m = String(raw || '').match(/^(\d+):(\d+)$/);
+  if (!m) return { si: 0, page: fallbackPage };
+  return { si: parseInt(m[1], 10), page: Math.max(1, parseInt(m[2], 10)) };
+}
+
 const { analyzeCandidate } = require('./analyzer');
+const { verifyCandidates } = require('./verifier');
+
+// Open every result link before returning it (?verify=false or VERIFY_LINKS=false to skip)
+const verifyEnabled = (req) => req.query.verify !== 'false' && process.env.VERIFY_LINKS !== 'false';
+
+/** How many candidates to queue for verification: some fail, so take a few more than needed. */
+const pendingCap = (needed, verify) => (verify ? needed * 2 + 4 : needed);
+
+const LINK_STATUS_LABELS = {
+  dead: 'link chết',
+  restricted: 'Drive khoá quyền',
+  mismatch: 'sai nội dung'
+};
+
+function summarizeDropped(dropped) {
+  const counts = {};
+  for (const c of dropped) {
+    const k = LINK_STATUS_LABELS[c.link_check?.status] || c.link_check?.status;
+    counts[k] = (counts[k] || 0) + 1;
+  }
+  return Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ');
+}
 const store = require('./store');
 const keyStore = require('./keyStore');
 const cache = require('./cache');
@@ -99,14 +152,37 @@ function matchesPlatformUrl(platform, url) {
     case 'facebook':
       return u.includes('facebook.com/') && (u.includes('/posts/') || u.includes('/permalink/') || u.includes('/p/') || u.includes('story_fbid'));
     case 'github':
-      return u.includes('github.com/') && !/\/(issues|pull|discussions|blob|tree)\//i.test(u);
+      // A person's profile or repo, not orgs/topics/followers/search pages
+      return (
+        u.includes('github.com/') &&
+        !/\/(issues|pull|discussions|blob|tree)\//i.test(u) &&
+        !/github\.com\/(orgs|topics|collections|sponsors|marketplace|search|features|enterprise|about|events|apps)(\/|$|\?)/i.test(u) &&
+        !/\/(followers|following|stargazers|network|members|people)(\/|$|\?)/i.test(u)
+      );
     case 'gdrive':
       return u.includes('drive.google.com/file/');
     case 'pdf':
       return /\.pdf(\?|$)/i.test(u) || /[?&](cv|resume)=pdf/i.test(u);
+    case 'portfolio':
+    case 'personal_web':
+      return isPersonalPageUrl(url);
     default:
       return true;
   }
+}
+
+// Company / organisation names in a GitHub or portfolio title
+const ORG_TITLE_RX =
+  /\b(co\.?,? ?ltd|company|corp(oration)?|jsc|inc\.?|engineering|technologies|technology|solutions|software|university|đại học|college|school|academy|official|community|foundation|group)\b|^github · /i;
+
+/** Platform URL rules plus content rules that need the analyzed candidate. */
+function isValidSource(c) {
+  if (!matchesPlatformUrl(c.platform, c.url)) return false;
+  if ((c.platform === 'pdf' || c.platform === 'gdrive') && c.is_cv_document === false) return false;
+  if ((c.platform === 'github' || c.platform === 'portfolio') && !c.candidate_name && ORG_TITLE_RX.test(c.title || '')) {
+    return false;
+  }
+  return true;
 }
 
 function buildFacets(candidates) {
@@ -198,6 +274,9 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
     const onlyNew = req.query.only_new === 'true';
     const autoSave = req.query.save === 'true';
     const nocache = req.query.nocache === 'true';
+    const verifyLinks = verifyEnabled(req);
+    const verifyCtx = { keyword, skills };
+    let deadLinks = 0;
 
     // When has_pdf=true, prioritize PDF & Google Drive CV sources if user selected all platforms
     const effectivePlatforms =
@@ -214,33 +293,31 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
     let roundsRun = 0;
     let autoRelaxedFreshness = false;
 
-    // Build progressive search strategies so the loop automatically jumps pages 1, 2, 3...
-    // and when one query runs dry on SearXNG, seamlessly expands to the next strategy until `limit` is reached!
-    const strategies = [
-      { label: 'exact', kw: keyword, loc: location, fresh: freshness, plats: effectivePlatforms }
-    ];
-    if (freshness !== 'any') {
-      strategies.push({ label: 'all_time', kw: keyword, loc: location, fresh: 'any', plats: effectivePlatforms });
-    }
-    strategies.push({ label: 'developer_variant', kw: `${keyword} developer`, loc: location, fresh: 'any', plats: effectivePlatforms });
-    strategies.push({ label: 'engineer_variant', kw: `${keyword} engineer`, loc: location, fresh: 'any', plats: effectivePlatforms });
-    if (location && location.toLowerCase() !== 'vietnam') {
-      strategies.push({ label: 'vietnam_wide', kw: keyword, loc: 'Vietnam', fresh: 'any', plats: effectivePlatforms });
-    }
-    strategies.push({ label: 'global_variant', kw: keyword, loc: '', fresh: 'any', plats: effectivePlatforms });
+    // Progressive strategies: pages 1, 2, 3... of each query, then the next strategy, until `limit`
+    // is reached or `max_pages` pages were scanned. `next_cursor` lets the caller continue later.
+    const strategies = buildStrategies({ keyword, location, freshness, platforms: effectivePlatforms });
+    const maxPages = clampInt(req.query.max_pages, DEFAULT_MAX_PAGES, 1, 50);
+    const cursor = parseCursor(req.query.cursor, startPage);
 
-    let maxPageReached = startPage;
+    let maxPageReached = cursor.page;
     const strategiesUsed = [];
+    let si = cursor.si;
+    let currentPage = cursor.page;
+    let pagesUsed = 0;
+    let nextCursor = null;
 
-    for (const strat of strategies) {
-      if (collected.length >= targetLimit) break;
+    outer: while (si < strategies.length) {
+      const strat = strategies[si];
       if (strat.label === 'all_time') autoRelaxedFreshness = true;
       strategiesUsed.push(strat.label);
-
-      let currentPage = strat.label === 'exact' ? startPage : 1;
       let emptyStreak = 0;
 
-      while (collected.length < targetLimit) {
+      while (true) {
+        if (collected.length >= targetLimit || pagesUsed >= maxPages) {
+          nextCursor = `${si}:${currentPage}`;
+          break outer;
+        }
+        pagesUsed++;
         roundsRun++;
         if (currentPage > maxPageReached) maxPageReached = currentPage;
 
@@ -266,10 +343,12 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
         if (roundErrors.length) allErrors.push(...roundErrors);
 
         let addedThisRound = 0;
+        const pending = [];
+        const needed = targetLimit - collected.length;
         const validRaw = raw.items.filter((i) => !i.error && i.url);
 
         for (const item of validRaw) {
-          if (collected.length >= targetLimit) break;
+          if (pending.length >= pendingCap(needed, verifyLinks)) break;
           const normUrl = String(item.url || '').trim().split('?')[0].replace(/\/+$/, '').toLowerCase();
           if (!normUrl || collectedUrls.has(normUrl)) continue;
           collectedUrls.add(normUrl);
@@ -277,7 +356,7 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
           const c = analyzeCandidate(item, { keyword, skills, level, location });
           c.is_new = !store.isDuplicate(c, seenIndex);
 
-          if (!matchesPlatformUrl(c.platform, c.url)) {
+          if (!isValidSource(c)) {
             filteredOut++;
             continue;
           }
@@ -314,9 +393,16 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
             continue;
           }
 
-          collected.push(c);
-          addedThisRound++;
+          pending.push(c);
         }
+
+        const { kept, dropped } = verifyLinks
+          ? await verifyCandidates(pending, verifyCtx, needed)
+          : { kept: pending.slice(0, needed), dropped: [] };
+        filteredOut += dropped.length;
+        deadLinks += dropped.length;
+        collected.push(...kept);
+        addedThisRound += kept.length;
 
         if (addedThisRound === 0) {
           emptyStreak++;
@@ -327,10 +413,12 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
 
         currentPage++;
         // Gentle pacing when live-querying SearXNG to avoid triggering upstream rate-limits
-        if (!raw.cached && collected.length < targetLimit) {
+        if (!raw.cached && collected.length < targetLimit && pagesUsed < maxPages) {
           await new Promise((r) => setTimeout(r, 700));
         }
       }
+      si++;
+      currentPage = 1;
     }
 
     if (sortBy === 'relevance') {
@@ -357,13 +445,17 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
       cached: cachedRounds > 0 && cachedRounds === roundsRun,
       requested_limit: targetLimit,
       rounds_run: roundsRun,
-      pages_scanned: `1..${maxPageReached} (${strategiesUsed.join(' → ')})`,
+      pages_scanned: `${pagesUsed} trang (${strategiesUsed.join(' → ')})`,
+      next_cursor: nextCursor,
+      has_more: Boolean(nextCursor),
       freshness: autoRelaxedFreshness ? 'any' : freshness,
       auto_relaxed_freshness: autoRelaxedFreshness,
       mode,
       only_new: onlyNew,
       skipped_duplicates: skippedDuplicates,
       filtered_out: filteredOut,
+      dead_links: deadLinks,
+      links_verified: verifyLinks,
       total: finalResults.length,
       facets: buildFacets(finalResults),
       queries: queriesUsed,
@@ -420,6 +512,9 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
     const onlyNew = req.query.only_new === 'true';
     const autoSave = req.query.save === 'true';
     const nocache = req.query.nocache === 'true';
+    const verifyLinks = verifyEnabled(req);
+    const verifyCtx = { keyword, skills };
+    let deadLinks = 0;
 
     const effectivePlatforms = hasPdfOnly && platforms.length > 2 ? ['pdf', 'gdrive'] : platforms;
 
@@ -430,30 +525,32 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
     let filteredOut = 0;
     let roundsRun = 0;
 
-    const strategies = [
-      { label: 'exact', kw: keyword, loc: location, fresh: freshness, plats: effectivePlatforms }
-    ];
-    if (freshness !== 'any') {
-      strategies.push({ label: 'all_time', kw: keyword, loc: location, fresh: 'any', plats: effectivePlatforms });
-    }
-    strategies.push({ label: 'developer', kw: `${keyword} developer`, loc: location, fresh: 'any', plats: effectivePlatforms });
-    strategies.push({ label: 'engineer', kw: `${keyword} engineer`, loc: location, fresh: 'any', plats: effectivePlatforms });
-    if (location && location.toLowerCase() !== 'vietnam') {
-      strategies.push({ label: 'vietnam_wide', kw: keyword, loc: 'Vietnam', fresh: 'any', plats: effectivePlatforms });
-    }
-    strategies.push({ label: 'global', kw: keyword, loc: '', fresh: 'any', plats: effectivePlatforms });
+    const strategies = buildStrategies({ keyword, location, freshness, platforms: effectivePlatforms });
+    const maxPages = clampInt(req.query.max_pages, DEFAULT_MAX_PAGES, 1, 50);
+    const cursor = parseCursor(req.query.cursor);
 
     sendEvent('log', {
-      message: `Bắt đầu quét "${keyword}"${location ? ` · ${location}` : ''} · Mục tiêu: ${targetLimit} CV · Nguồn: ${effectivePlatforms.join(', ')}`
+      message: `${cursor.si || cursor.page > 1 ? 'Tìm thêm' : 'Bắt đầu quét'} "${keyword}"${location ? ` · ${location}` : ''} · Mục tiêu: ${targetLimit} CV · Tối đa ${maxPages} trang · Thời gian: ${freshness} · Nguồn: ${effectivePlatforms.join(', ')}`
     });
 
-    for (const strat of strategies) {
-      if (aborted || collected.length >= targetLimit) break;
+    let si = cursor.si;
+    let currentPage = cursor.page;
+    let pagesUsed = 0;
+    let nextCursor = null;
 
-      let currentPage = 1;
+    outer: while (!aborted && si < strategies.length) {
+      const strat = strategies[si];
+      if (strat.label === 'all_time') {
+        sendEvent('log', { message: 'Đã hết kết quả trong khoảng thời gian đã chọn — mở rộng sang mọi thời điểm.' });
+      }
       let emptyStreak = 0;
 
-      while (!aborted && collected.length < targetLimit) {
+      while (!aborted) {
+        if (collected.length >= targetLimit || pagesUsed >= maxPages) {
+          nextCursor = `${si}:${currentPage}`;
+          break outer;
+        }
+        pagesUsed++;
         roundsRun++;
         sendEvent('log', {
           message: `Vòng ${roundsRun} [${strat.label}] · Trang ${currentPage} — đang truy vấn SearXNG...`
@@ -476,13 +573,14 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
 
         if (aborted) break;
 
-        const batchAdded = [];
+        const pending = [];
+        const needed = targetLimit - collected.length;
         let roundFiltered = 0;
         let roundDupes = 0;
         const validRaw = raw.items.filter((i) => !i.error && i.url);
 
         for (const item of validRaw) {
-          if (collected.length >= targetLimit) break;
+          if (pending.length >= pendingCap(needed, verifyLinks)) break;
           const normUrl = String(item.url || '').trim().split('?')[0].replace(/\/+$/, '').toLowerCase();
           if (!normUrl || collectedUrls.has(normUrl)) continue;
           collectedUrls.add(normUrl);
@@ -490,7 +588,7 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
           const c = analyzeCandidate(item, { keyword, skills, level, location });
           c.is_new = !store.isDuplicate(c, seenIndex);
 
-          if (!matchesPlatformUrl(c.platform, c.url) || (c.score_breakdown?.relevance || 0) === 0) {
+          if (!isValidSource(c) || (c.score_breakdown?.relevance || 0) === 0) {
             filteredOut++;
             roundFiltered++;
             continue;
@@ -516,9 +614,20 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
             continue;
           }
 
-          collected.push(c);
-          batchAdded.push(c);
+          pending.push(c);
         }
+
+        if (verifyLinks && pending.length) {
+          sendEvent('log', { message: `Vòng ${roundsRun}: đang mở thử ${pending.length} link để kiểm tra nội dung...` });
+        }
+        const { kept: batchAdded, dropped } = verifyLinks
+          ? await verifyCandidates(pending, verifyCtx, needed, () => aborted)
+          : { kept: pending.slice(0, needed), dropped: [] };
+        if (aborted) break;
+        filteredOut += dropped.length;
+        roundFiltered += dropped.length;
+        deadLinks += dropped.length;
+        collected.push(...batchAdded);
 
         if (autoSave && batchAdded.length > 0) {
           store.upsertMany(batchAdded);
@@ -537,7 +646,7 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
         });
 
         sendEvent('log', {
-          message: `Vòng ${roundsRun} xong: +${batchAdded.length} CV (Tổng ${collected.length}/${targetLimit}) · Lọc rác: ${roundFiltered} · Trùng: ${roundDupes}${raw.cached ? ' · Cache' : ''}${raw.providers?.apify ? ` · Apify: ${raw.providers.apify} truy vấn (key còn dùng được ${raw.apify_keys.available}/${raw.apify_keys.total})` : ''}${raw.providers?.brave ? ` · Brave: ${raw.providers.brave} truy vấn (${raw.brave_usage.used}/${raw.brave_usage.limit} tháng này)` : ''}`
+          message: `Vòng ${roundsRun} xong: +${batchAdded.length} CV (Tổng ${collected.length}/${targetLimit}) · Lọc rác: ${roundFiltered}${dropped.length ? ` (link: ${summarizeDropped(dropped)})` : ''} · Trùng: ${roundDupes}${raw.too_old ? ` · Quá cũ: ${raw.too_old}` : ''}${raw.cached ? ' · Cache' : ''}${raw.providers?.apify ? ` · Apify: ${raw.providers.apify} truy vấn (key còn dùng được ${raw.apify_keys.available}/${raw.apify_keys.total})` : ''}${raw.providers?.brave ? ` · Brave: ${raw.providers.brave} truy vấn (${raw.brave_usage.used}/${raw.brave_usage.limit} tháng này)` : ''}`
         });
         const roundWarnings = [...(raw.warnings || []), ...raw.items.filter((i) => i.error).map((i) => i.error)];
         if (roundWarnings.length) {
@@ -556,10 +665,12 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
 
         currentPage++;
         // Gentle pacing when live-querying SearXNG to avoid triggering upstream rate-limits
-        if (!aborted && !raw.cached && collected.length < targetLimit) {
+        if (!aborted && !raw.cached && collected.length < targetLimit && pagesUsed < maxPages) {
           await new Promise((r) => setTimeout(r, 700));
         }
       }
+      si++;
+      currentPage = 1;
     }
 
     if (!aborted) {
@@ -579,7 +690,12 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
         total: collected.length,
         requested_limit: targetLimit,
         rounds_run: roundsRun,
+        pages_scanned: pagesUsed,
+        next_cursor: nextCursor,
+        has_more: Boolean(nextCursor),
         filtered_out: filteredOut,
+        dead_links: deadLinks,
+        links_verified: verifyLinks,
         skipped_duplicates: skippedDuplicates,
         facets: buildFacets(collected),
         results: collected

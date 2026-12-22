@@ -17,6 +17,87 @@ function normalizeText(str) {
   return stripAccents(str).toLowerCase();
 }
 
+/* ------------------------------------------------------------------ */
+/* Text cleaning                                                        */
+/* ------------------------------------------------------------------ */
+const HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', middot: '·', hellip: '…', ndash: '–', mdash: '—' };
+
+function decodeEntities(str) {
+  return String(str || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, code) => {
+    if (code[0] === '#') {
+      const n = code[1].toLowerCase() === 'x' ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
+      return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : m;
+    }
+    return HTML_ENTITIES[code.toLowerCase()] ?? m;
+  });
+}
+
+/** Strip HTML tags/entities and collapse whitespace. */
+function cleanText(str) {
+  return decodeEntities(
+    String(str || '')
+      .replace(/<\/?(strong|b|em|i|u|span|mark|font)\b[^>]*>/gi, '')
+      .replace(/<[^>]*>/g, ' ')
+  )
+    .replace(/[\u200b-\u200d\ufeff]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const TITLE_SITE_SUFFIX =
+  /\s*[|\-–—·:]\s*(linkedin|facebook|github|google drive|behance|dribbble|notion|read\.cv|topcv|vietnamworks|scribd|studocu|issuu)\s*$/i;
+
+/** Remove trailing site names ("| LinkedIn", "- Facebook", "· GitHub") and trailing ellipses. */
+function cleanTitle(title) {
+  let t = cleanText(title);
+  for (let i = 0; i < 3; i++) {
+    const next = t
+      .replace(TITLE_SITE_SUFFIX, '')
+      .replace(/\s*[|\-–—]\s*professional profile\s*$/i, '')
+      .replace(/\s*(\.{3}|…)\s*$/, '')
+      .trim();
+    if (next === t) break;
+    t = next;
+  }
+  return t;
+}
+
+/* Common Vietnamese family names: a match on one of these alone does not prove an email belongs to someone */
+const VN_SURNAMES = new Set([
+  'nguyen', 'tran', 'le', 'pham', 'hoang', 'huynh', 'phan', 'vu', 'vo', 'dang', 'bui', 'do', 'ho', 'ngo',
+  'duong', 'ly', 'truong', 'dinh', 'lam', 'mai', 'cao', 'luu', 'ha', 'ta', 'trinh', 'doan', 'van', 'thi'
+]);
+
+const FREE_MAIL_DOMAINS = /@(gmail|googlemail|yahoo|ymail|hotmail|outlook|live|icloud|me|proton|protonmail|zoho|gmx|aol|yandex|mail)\.[a-z.]+$/i;
+
+function nameTokens(name) {
+  return normalizeText(name)
+    .replace(/[^a-z\s]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+}
+
+/**
+ * Does the email's local part look like it belongs to this person?
+ * Needs a given-name token (>=3 chars, not a common surname), or two name tokens together.
+ */
+function emailMatchesName(email, name) {
+  const tokens = nameTokens(name);
+  if (!tokens.length) return false;
+  const local = normalizeText(email.split('@')[0]).replace(/[^a-z]/g, '');
+  if (!local) return false;
+
+  const strong = tokens.filter((t) => t.length >= 3 && !VN_SURNAMES.has(t));
+  if (strong.some((t) => local.includes(t))) return true;
+
+  const hits = tokens.filter((t) => t.length >= 3 && local.includes(t));
+  if (hits.length >= 2) return true;
+
+  // Initials + surname, e.g. "nhhminh" for "Nguyen Huu Hoang Minh", "tungnt" for "Thanh Tung Nguyen"
+  const initials = tokens.map((t) => t[0]).join('');
+  return initials.length >= 3 && (local.includes(initials) || local.includes([...initials].reverse().join('')));
+}
+
 const HIGH_INTENT_SIGNALS = [
   { label: 'tìm việc', norm: 'tim viec', weight: 16 },
   { label: 'rải CV', norm: 'rai cv', weight: 18 },
@@ -68,7 +149,15 @@ const HR_NOISE_SIGNALS = [
   'top 30 mau'
 ];
 
+// Title opens like a job ad. "em can tim viec" / "em can job" is a seeker, so those are excluded.
+const RECRUIT_TITLE_RX =
+  /\btuyen\b(?! sinh)|^\s*(\[[^\]]*\]\s*)?(tuyen|can tuyen|hiring|we are hiring|urgent hiring|tim kiem (?!viec|co hoi|job)|(em|minh|ben em|team em|cty|cong ty|anh|chi) can (?!tim|xin|job|viec|co hoi))/;
+const RECRUIT_TEXT_RX =
+  /\bluong (den|upto|up to|tu|toi|len den|thoa thuan)\b|\bup to \d+\s*(m|tr|trieu|\$|usd|k)\b|\b\d+\s*slots?\b|\bonboard (ngay|asap|som)\b|#(recruitment|hiring|tuyendung|vieclam|jobs?|hr)\b|\bheadhunt|\bjd\s*[:\-]|\bapply (now|tai|here)\b|\bung tuyen ngay\b|\bgui cv (ve|qua|toi)\b|\binbox (em|minh) (de|nhan) jd\b/;
+const HR_EMAIL_RX = /^(hr|tuyendung|recruit\w*|career\w*|talent\w*|hiring|jobs?)[._\-0-9]|^(hr|tuyendung)\w*@/;
+
 const HR_URL_PATTERNS = [
+  /headhunt/i,
   /[_\-/]hiring[_\-/]/i,
   /[_\-/]recruiter/i,
   /[_\-/]talent[a-z0-9]*[_\-/]/i,
@@ -147,19 +236,36 @@ function extractEmails(text) {
   return { all: unique, personal, hrEmails };
 }
 
+/**
+ * Vietnamese mobile numbers in any common form: 0912345678, 0912.345.678, +84 912 345 678,
+ * (+84) 968.126.242, +84 033 696 1996. Returned normalized as 0XXXXXXXXX with their position.
+ */
+function extractPhonesWithIndex(text) {
+  const rx = /(?<![\d+])(?:\(?\+?84\)?[\s.\-]*0?|0)([35789](?:[\s.\-]?\d){8})(?![\d])/g;
+  const out = [];
+  const seen = new Set();
+  let m;
+  while ((m = rx.exec(String(text || '')))) {
+    const phone = `0${m[1].replace(/\D/g, '')}`;
+    if (phone.length !== 10 || /^0(\d)\1{8}$/.test(phone) || seen.has(phone)) continue;
+    seen.add(phone);
+    out.push({ phone, index: m.index });
+  }
+  return out;
+}
+
 function extractPhones(text) {
-  const matches = String(text || '').match(/(?:\+?84|0)(?:3|5|7|8|9)[0-9.\-\s]{7,10}/g) || [];
-  const cleaned = matches
-    .map((p) => p.replace(/[.\-\s]/g, ''))
-    .filter((p) => p.length >= 9 && p.length <= 12);
-  return [...new Set(cleaned)];
+  return extractPhonesWithIndex(text).map((p) => p.phone);
 }
 
 function extractExperienceYears(normText) {
+  // Only explicit experience phrases: a bare "3 nam" / "3 years" matches far too much
+  // (job requirements, "sinh vien nam 3", project durations...).
   const patterns = [
-    /(\d+(?:[.,]\d+)?)\s*\+?\s*(?:nam kinh nghiem|nam kn|years? of experience|yrs? of experience|years? exp|yrs? exp)/i,
-    /(?:kinh nghiem|exp(?:erience)?)\s*[:\-]?\s*(\d+(?:[.,]\d+)?)\s*\+?\s*(?:nam|years?|yrs?)/i,
-    /(\d+(?:[.,]\d+)?)\s*\+?\s*(?:nam|years?|yrs?)\b/i
+    /(\d+(?:[.,]\d+)?)\s*\+?\s*(?:nam kinh nghiem|nam kn|years? of (?:professional |working |work |industry )?experience|yrs? of experience|years? exp\b|yrs? exp\b|(?:years?|yrs?) (?:in|at|with) )/i,
+    /(?:kinh nghiem|experience|exp)\s*[:\-]?\s*(\d+(?:[.,]\d+)?)\s*\+?\s*(?:nam|years?|yrs?)\b/i,
+    // "6+ years shipping ...", "over 6 years of programming experience", "7 years of React and TypeScript work"
+    /(\d+(?:[.,]\d+)?)\s*\+?\s*(?:years?|yrs?|nam)\s+(?:of\s+)?(?:[a-z0-9.#/+&-]+\s+){0,5}?(?:experience|kinh nghiem|work|working|shipping|building|developing|programming|lam viec)\b/i
   ];
 
   for (const rx of patterns) {
@@ -174,29 +280,100 @@ function extractExperienceYears(normText) {
   return null;
 }
 
-function detectSeniority(normText, expYears) {
-  if (/\b(intern|internship|thuc tap|thuc tap sinh|senior student|final year student|sinh vien)\b/.test(normText)) {
-    return 'intern';
-  }
-  if (/\b(tech lead|team lead|principal|staff engineer|head of|director|vp|manager|truong nhom|truong phong)\b/.test(normText)) {
+function seniorityFromKeywords(normText) {
+  if (/\b(intern|internship|thuc tap|thuc tap sinh|final year student|sinh vien nam cuoi)\b/.test(normText)) return 'intern';
+  if (/\b(tech lead|team lead|technical lead|principal|staff engineer|head of|director|engineering manager|truong nhom|truong phong)\b/.test(normText)) {
     return 'lead';
   }
   if (/\b(senior|sr\.?)\b/.test(normText)) return 'senior';
   if (/\b(middle|mid-level|mid level)\b/.test(normText)) return 'middle';
   if (/\b(junior|jr\.?)\b/.test(normText)) return 'junior';
-  if (/\b(fresher|moi ra truong|graduate)\b/.test(normText)) return 'fresher';
+  if (/\b(fresher|moi ra truong|new grad|recent graduate)\b/.test(normText)) return 'fresher';
+  return null;
+}
+
+function seniorityFromYears(expYears) {
+  if (expYears >= 5) return 'senior';
+  if (expYears >= 2.5) return 'middle';
+  if (expYears >= 1) return 'junior';
+  return 'fresher';
+}
+
+/** The title (the person's headline) is trusted over the snippet; stated years beat a contradicting keyword. */
+function detectSeniority(normText, expYears, normTitle = '') {
+  const kw = seniorityFromKeywords(normTitle) || seniorityFromKeywords(normText);
+  if (kw && expYears !== null) {
+    const byYears = seniorityFromYears(expYears);
+    if ((kw === 'intern' || kw === 'fresher') && expYears >= 2) return byYears;
+    if ((kw === 'senior' || kw === 'lead') && expYears < 2) return byYears;
+  }
+  if (kw) return kw;
 
   if (expYears !== null) {
-    if (expYears >= 5) return 'senior';
-    if (expYears >= 2.5) return 'middle';
-    if (expYears >= 1) return 'junior';
-    return 'fresher';
+    return seniorityFromYears(expYears);
   }
   return 'unknown';
 }
 
+const NAME_NOISE_WORDS = /(^|[\s\-_])(cv|resume|résumé|curriculum vitae|profile|portfolio|hồ sơ|ho so)(?=[\s\-_]|$)/gi;
+const NAME_LOWERCASE_PARTICLES = new Set(['de', 'da', 'van', 'von', 'der', 'den', 'la', 'le', 'di', 'du', 'dos', 'bin', 'binti']);
+const LOCATION_WORDS = /\b(ho chi minh( city)?|hồ chí minh|hcmc?|ha ?noi|hà nội|da nang|đà nẵng|viet ?nam|việt nam)\b.*$/i;
+
+/** Reject anything that does not look like a person's name. */
+function sanitizeName(raw) {
+  if (!raw) return null;
+  let n = cleanText(raw)
+    .replace(/\.(pdf|docx?)$/i, '')
+    .replace(/\([^)]*\)?/g, ' ') // nicknames "(Dylan)", also an unclosed "(Gnud"
+    .replace(/^(about( me)?|giới thiệu|gioi thieu|hi,? i'?m|i'?m|hello,? i'?m|xin chào,? tôi là|tôi là)\s+/i, '')
+    .replace(/['’]s\b/g, '')
+    .replace(/[_]+/g, ' ')
+    .replace(LOCATION_WORDS, '')
+    .replace(NAME_NOISE_WORDS, ' ')
+    .replace(/[,;:•·|()[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s\-–—.]+|[\s\-–—]+$/g, '')
+    .trim();
+  if (n.length < 2 || n.length > 50) return null;
+  if (/[@/\\]|https?|www\.|\d{2,}/i.test(n)) return null;
+  let words = n.split(' ');
+  if (words.length > 6) return null;
+  // Normalize ALL-CAPS / all-lowercase names: "TRAN CONG KHANH", "nguyen hoang phuc" -> "Tran Cong Khanh"
+  if (n === n.toUpperCase() || n === n.toLowerCase()) {
+    words = words.map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+    n = words.join(' ');
+  }
+  // Every word of a name starts with a capital letter ("The CEO in post", "khoa252000" are not names)
+  if (words.some((w) => !/^\p{Lu}/u.test(w) && !NAME_LOWERCASE_PARTICLES.has(w.toLowerCase()))) return null;
+  if (words[0] === 'The') return null;
+  if (words.length < 2) return null; // a single word ("React", "Don", "Percy") is not a usable name
+  if (
+    /\b(developer|dev|engineer|engineering|designer|frontend|front-end|backend|back-end|fullstack|full-stack|full|stack|software|portfolio|lead|senior|junior|manager|intern|hiring|tuyen|tuyển|job|jobs|download|tải|group|nhóm|cong ty|công ty|company|team|co\.?|ltd|jsc|corp|inc|university|đại học|dai hoc|school|lab|labs|studio|agency|official|mục lục|muc luc|handbook|report|guide|book|information|course|react|vue|angular|node|python|java)\b/i.test(n)
+  ) {
+    return null;
+  }
+  return n;
+}
+
 function extractCandidateName(title, url, platform) {
-  const rawTitle = String(title || '').trim();
+  return sanitizeName(extractRawCandidateName(title, url, platform)) || nameFromTitleSegments(title);
+}
+
+/**
+ * Fallback for portfolio/personal sites and new title formats: "Hoang Phuong | Frontend Developer",
+ * "Developer | Portfolio: Tran Vu Duy", "Lead Engineer, BonBon - Nguyen Le Phong".
+ * Takes the first segment that reads as a person's name (2-5 capitalised words, no job words).
+ */
+function nameFromTitleSegments(title) {
+  const segments = cleanTitle(title).split(/\s*[|–—:·•]\s*|\s+-\s+|,\s+/);
+  const names = segments.map(sanitizeName).filter((n) => n && n.split(' ').length <= 5);
+  // A segment carrying a Vietnamese family name beats e.g. a company name ("BonBon Mobility")
+  const vn = names.find((n) => nameTokens(n).some((t) => VN_SURNAMES.has(t) && t.length >= 2));
+  return vn || names[0] || null;
+}
+
+function extractRawCandidateName(title, url, platform) {
+  const rawTitle = cleanTitle(title);
   if (!rawTitle) return null;
 
   // LinkedIn profile/post patterns: "Nguyen Van A - Senior React | LinkedIn" or "Nguyen Van A on LinkedIn: ..."
@@ -217,13 +394,20 @@ function extractCandidateName(title, url, platform) {
       .replace(/\.pdf$/i, '')
       .replace(/^(cv|resume|curriculum vitae)[_\-\s]+/i, '')
       .replace(/[_]+/g, ' ')
-      .split(/[-|–—]/)[0]
+      .split(/\s[-|–—•·]\s|[|–—•·]/)[0]
       .trim();
     if (cleaned.length >= 2 && cleaned.length <= 45) return cleaned;
   }
 
-  // GitHub pattern: "username (Full Name) · GitHub"
+  // GitHub: "Full Name username" (current) or "username (Full Name) · GitHub" (older)
   if (platform === 'github') {
+    const user = String(url || '').match(/github\.com\/([A-Za-z0-9-]+)/i)?.[1];
+    if (user) {
+      const words = rawTitle.split(/\s+/);
+      if (words.length >= 2 && words[words.length - 1].toLowerCase() === user.toLowerCase()) {
+        return words.slice(0, -1).join(' ');
+      }
+    }
     const ghMatch = rawTitle.match(/\(([^)]+)\)/);
     if (ghMatch && ghMatch[1].length >= 2 && ghMatch[1].length <= 50) return ghMatch[1].trim();
   }
@@ -306,7 +490,64 @@ function computeFreshnessScore(dateStr) {
   return 5;
 }
 
+/**
+ * Keep only contacts that plausibly belong to the candidate. Search snippets often splice in
+ * text from other people (a recruiter, a colleague, a company footer).
+ * - Email whose local part matches the candidate's name: kept.
+ * - Non-matching email on a company domain: dropped.
+ * - Non-matching free-mail email: kept only for the candidate's own CV file (pdf/gdrive) or when no name is known.
+ * - A phone printed right next to a dropped email belongs to that other person: dropped.
+ * Dropped values go to `other_emails` / `other_phones` so nothing is silently lost.
+ */
+function attributeContacts(text, personalEmails, candidateName, platform) {
+  const ownFile = platform === 'pdf' || platform === 'gdrive';
+  const emails = [];
+  const otherEmails = [];
+
+  for (const email of personalEmails) {
+    if (candidateName && emailMatchesName(email, candidateName)) emails.push(email);
+    else if (!candidateName && FREE_MAIL_DOMAINS.test(email)) emails.push(email);
+    else if (!candidateName && ownFile) emails.push(email);
+    else if (candidateName && ownFile && FREE_MAIL_DOMAINS.test(email)) emails.push(email);
+    else otherEmails.push(email);
+  }
+
+  const lower = text.toLowerCase();
+  const otherEmailPos = otherEmails.map((e) => lower.indexOf(e)).filter((i) => i >= 0);
+  const phones = [];
+  const otherPhones = [];
+  for (const { phone, index } of extractPhonesWithIndex(text)) {
+    const nearOther = otherEmailPos.some((pos) => Math.abs(pos - index) <= 80);
+    (nearOther ? otherPhones : phones).push(phone);
+  }
+
+  return { emails, phones, otherEmails, otherPhones };
+}
+
+// PDFs that are clearly not a person's CV: reports, theses, handbooks, official letters, catalogues
+const NOT_CV_DOC_RX =
+  /\b(muc luc|handbook|guide ?book|huong dan|giao trinh|bai giang|luan an|luan van|khoa luan|cong van|quyet dinh|thong bao|ke hoach|bao cao|annual report|report 20\d\d|proceedings|journal|tap chi|hoi thao|conference|lecture notes|catalog(ue)?|brochure|price list|bang gia|ho so nang luc|company profile|de thi|syllabus|tuyen sinh|chuong trinh dao tao|universal registration document|theory|thesis|dissertation|research paper|statutory accounts|offshore)\b/;
+const CV_DOC_RX =
+  /\b(cv|resume|curriculum vitae|ho so (xin viec|ca nhan|ung vien)|so yeu ly lich|work experience|kinh nghiem lam viec|professional experience|education|hoc van|skills|ky nang|objective|muc tieu nghe nghiep)\b/;
+
+/** For pdf/gdrive results: does this file look like a person's CV? */
+function looksLikeCvDocument(normTitle, normText, rawUrl, candidateName, hasContact) {
+  if (NOT_CV_DOC_RX.test(normTitle) || NOT_CV_DOC_RX.test(normalizeText(decodeURIComponent(rawUrl || '')))) return false;
+  if (CV_DOC_RX.test(`${normTitle} ${normText} ${normalizeText(rawUrl)}`)) return true;
+  // No CV wording: accept a named file with contact details or a job title ("PHAM GIA BAO - Fullstack Developer")
+  return Boolean(
+    candidateName &&
+      (hasContact || /\b(developer|engineer|designer|analyst|tester|qa|qc|devops|architect|programmer|lap trinh vien|ky su)\b/.test(normTitle))
+  );
+}
+
 function analyzeCandidate(item, searchContext = {}) {
+  item = {
+    ...item,
+    title: cleanTitle(item.title),
+    snippet: cleanText(item.snippet),
+    content: item.content ? cleanText(item.content) : item.content
+  };
   const rawCombined = `${item.title || ''} ${item.snippet || ''} ${item.content || ''}`;
   const normCombined = normalizeText(rawCombined);
 
@@ -330,7 +571,9 @@ function analyzeCandidate(item, searchContext = {}) {
   }
 
   const emailInfo = extractEmails(rawCombined);
-  const phones = extractPhones(rawCombined);
+  const candidateName = extractCandidateName(item.title, item.url || item.source_url, item.platform);
+  const attributed = attributeContacts(rawCombined, emailInfo.personal, candidateName, item.platform);
+  const phones = attributed.phones;
 
   // HR email prefix is a very strong indicator of HR posting
   if (emailInfo.hrEmails.length > 0 && emailInfo.personal.length === 0) {
@@ -345,8 +588,21 @@ function analyzeCandidate(item, searchContext = {}) {
     }
   }
 
-  // Catch standalone "hiring" in title or HR/recruiter slugs in URL
+  // Recruiting posts: "Tuyển ...", "[HCM] Em cần Fullstack ...", "lương đến 18 triệu", "3 slots", "#recruitment"
   const normTitleForHr = normalizeText(item.title || '');
+  // On a profile/CV the snippet can quote someone else's job post (LinkedIn activity "#Hiring"),
+  // so only the title counts there; posts (LinkedIn/Facebook) are judged on their whole text.
+  const isPost = item.platform === 'linkedin' || item.platform === 'facebook';
+  if (
+    RECRUIT_TITLE_RX.test(normTitleForHr) ||
+    RECRUIT_TEXT_RX.test(isPost ? normCombined : normTitleForHr) ||
+    emailInfo.all.some((e) => HR_EMAIL_RX.test(e))
+  ) {
+    intentScore -= 35;
+    isLikelyHR = true;
+  }
+
+  // Catch standalone "hiring" in title or HR/recruiter slugs in URL
   const rawUrl = String(item.url || item.source_url || '');
   if (/\bhiring\b/.test(normTitleForHr) || HR_URL_PATTERNS.some((rx) => rx.test(rawUrl))) {
     intentScore -= 35;
@@ -403,7 +659,7 @@ function analyzeCandidate(item, searchContext = {}) {
 
   // 4. Contact & Actionability Score (0 - 15 pts)
   let contactScore = 0;
-  if (emailInfo.personal.length > 0) contactScore += 8;
+  if (attributed.emails.length > 0) contactScore += 8;
   if (phones.length > 0) contactScore += 8;
   if (item.platform === 'pdf' || item.platform === 'gdrive' || item.platform === 'linkedin_profile') {
     contactScore += 4;
@@ -418,11 +674,10 @@ function analyzeCandidate(item, searchContext = {}) {
 
   // Structured entity extraction
   const expYears = extractExperienceYears(normCombined);
-  const seniority = detectSeniority(normCombined, expYears);
+  const seniority = detectSeniority(normCombined, expYears, normalizeText(item.title || ''));
   const skills = extractSkills(rawCombined, requestedSkills);
-  const candidateName = extractCandidateName(item.title, item.url || item.source_url, item.platform);
   const profiles = extractProfiles(rawCombined, item.url || item.source_url);
-  const hasContact = emailInfo.personal.length > 0 || phones.length > 0;
+  const hasContact = attributed.emails.length > 0 || phones.length > 0;
   const rawUrlStr = String(item.url || item.source_url || '');
   const hasPdf =
     item.platform === 'pdf' ||
@@ -430,6 +685,16 @@ function analyzeCandidate(item, searchContext = {}) {
     /\.pdf(\?|$)/i.test(rawUrlStr) ||
     /[?&](cv|resume)=pdf/i.test(rawUrlStr) ||
     Boolean(profiles.cv_pdf || profiles.cv_drive);
+
+  const isFile = item.platform === 'pdf' || item.platform === 'gdrive';
+  let isCvDocument = null;
+  if (isFile) {
+    try {
+      isCvDocument = looksLikeCvDocument(normalizeText(item.title || ''), normCombined, rawUrlStr, candidateName, hasContact);
+    } catch (_) {
+      isCvDocument = looksLikeCvDocument(normalizeText(item.title || ''), normCombined, '', candidateName, hasContact);
+    }
+  }
 
   let statusTag = 'Mở (Cần kiểm tra)';
   if (isLikelyHR) statusTag = 'Nghi bài HR tuyển dụng';
@@ -454,6 +719,8 @@ function analyzeCandidate(item, searchContext = {}) {
     status_tag: statusTag,
     is_likely_hr: isLikelyHR,
     is_likely_hired: isLikelyHired,
+    // pdf/gdrive only: false = a document that is not a CV (report, thesis, handbook...); null for other sources
+    is_cv_document: isCvDocument,
     seniority,
     experience_years: expYears,
     skills,
@@ -462,8 +729,11 @@ function analyzeCandidate(item, searchContext = {}) {
     has_contact: hasContact,
     has_pdf: hasPdf,
     contacts: {
-      emails: emailInfo.personal.length > 0 ? emailInfo.personal : emailInfo.all,
-      phones
+      emails: attributed.emails,
+      phones,
+      // Found in the same snippet but most likely someone else's (recruiter, colleague, company)
+      other_emails: [...attributed.otherEmails, ...emailInfo.hrEmails],
+      other_phones: attributed.otherPhones
     },
     profiles,
     images: Array.isArray(item.images) ? item.images : []
@@ -472,5 +742,7 @@ function analyzeCandidate(item, searchContext = {}) {
 
 module.exports = {
   analyzeCandidate,
+  cleanText,
+  cleanTitle,
   stripAccents
 };

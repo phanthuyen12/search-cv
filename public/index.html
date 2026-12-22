@@ -77,12 +77,13 @@
 
           <div class="search-filters-row">
             <select id="s-plat" class="inp" title="Nguồn tìm kiếm">
-              <option value="linkedin,linkedin_profile,facebook,github,pdf,gdrive,portfolio" selected>Tất cả 7 nguồn
+              <option value="linkedin,linkedin_profile,facebook,github,pdf,gdrive,portfolio,personal_web" selected>Tất cả 8 nguồn
               </option>
               <option value="linkedin_profile,github,pdf,gdrive">Profile &amp; CV (LI + GH + PDF + Drive)</option>
               <option value="linkedin,linkedin_profile">LinkedIn Posts + Profiles</option>
               <option value="pdf,gdrive">File CV trực tiếp (PDF + Drive)</option>
               <option value="github,portfolio">GitHub + Portfolio</option>
+              <option value="portfolio,personal_web">Portfolio + Web cá nhân (không LinkedIn/FB)</option>
               <option value="linkedin_profile">Chỉ LinkedIn Profile</option>
               <option value="github">Chỉ GitHub</option>
               <option value="facebook">Chỉ Facebook</option>
@@ -104,8 +105,10 @@
               <option value="day">24 giờ qua</option>
               <option value="3days">3 ngày qua</option>
               <option value="week">7 ngày qua</option>
-              <option value="month">30 ngày qua</option>
+              <option value="month">1 tháng qua</option>
               <option value="3months">3 tháng qua</option>
+              <option value="6months">6 tháng qua</option>
+              <option value="year">1 năm qua</option>
             </select>
 
             <select id="s-mode" class="inp" title="Chế độ tìm">
@@ -121,6 +124,10 @@
               <label class="num-pill">
                 Số CV muốn nhận:
                 <input type="number" id="s-limit" class="inp inp-sm" value="20" min="1" style="width:78px;" />
+              </label>
+              <label class="num-pill" title="Số trang quét mỗi lần bấm Tìm / Tìm thêm">
+                Số trang:
+                <input type="number" id="s-pages" class="inp inp-sm" value="6" min="1" max="50" style="width:60px;" />
               </label>
               <select id="s-sort" class="inp inp-sm">
                 <option value="score" selected>Xếp: Điểm cao nhất</option>
@@ -176,6 +183,10 @@
               </tr>
             </tbody>
           </table>
+          <div id="load-more-wrap" style="display:none; text-align:center; padding:14px;">
+            <button id="btn-load-more" class="btn btn-ghost">Tìm thêm</button>
+            <div id="load-more-hint" class="sub-meta" style="margin-top:6px;"></div>
+          </div>
         </div>
       </section>
 

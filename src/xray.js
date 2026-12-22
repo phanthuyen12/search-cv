@@ -12,14 +12,50 @@ const REQUEST_TIMEOUT_MS = parseInt(process.env.SEARCH_TIMEOUT_MS || '15000', 10
 const CACHE_TTL_MS = parseInt(process.env.SEARCH_CACHE_TTL_MS || String(15 * 60 * 1000), 10);
 const DEFAULT_SEARXNG_URL = (process.env.SEARXNG_URL || 'http://localhost:8888').replace(/\/+$/, '');
 
+// days: exact window. Google gets it as `after:YYYY-MM-DD`, Brave as a custom date range,
+// SearXNG only knows day/week/month/year so its results are also post-filtered by date.
 const FRESHNESS_MAP = {
-  day: { searxTimeRange: 'day' },
-  '3days': { searxTimeRange: 'week' },
-  week: { searxTimeRange: 'week' },
-  month: { searxTimeRange: 'month' },
-  '3months': { searxTimeRange: 'year' },
-  any: { searxTimeRange: '' }
+  day: { searxTimeRange: 'day', days: 1 },
+  '3days': { searxTimeRange: 'week', days: 3 },
+  week: { searxTimeRange: 'week', days: 7 },
+  month: { searxTimeRange: 'month', days: 31 },
+  '3months': { searxTimeRange: 'year', days: 92 },
+  '6months': { searxTimeRange: 'year', days: 183 },
+  year: { searxTimeRange: 'year', days: 366 },
+  any: { searxTimeRange: '', days: 0 }
 };
+
+/** Cutoff date (YYYY-MM-DD) for a freshness value, or '' for no limit. */
+function freshnessCutoff(freshness) {
+  const days = (FRESHNESS_MAP[freshness] || {}).days;
+  if (!days) return '';
+  return new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+}
+
+/** Parse a result date ("2026-11-03T..", "Nov 5, 2026", "3 days ago", "2 tuần trước"). Returns ms or null. */
+function parseResultDate(value) {
+  const s = String(value || '').trim().toLowerCase();
+  if (!s) return null;
+  const rel = s.match(/(\d+)\s*(min|minute|phút|hour|giờ|day|ngày|week|tuần|month|tháng|year|năm)/);
+  if (rel && /(ago|trước)/.test(s)) {
+    const n = parseInt(rel[1], 10);
+    const unit = rel[2];
+    const day = 86400000;
+    const ms = /min|phút|hour|giờ/.test(unit) ? 0 : /day|ngày/.test(unit) ? n * day : /week|tuần/.test(unit) ? n * 7 * day
+      : /month|tháng/.test(unit) ? n * 30 * day : n * 365 * day;
+    return Date.now() - ms;
+  }
+  const t = Date.parse(value);
+  return Number.isNaN(t) ? null : t;
+}
+
+/** Drop results whose known date is older than the window (results without a date are kept). */
+function isWithinFreshness(item, freshness) {
+  const cutoff = freshnessCutoff(freshness);
+  if (!cutoff) return true;
+  const t = parseResultDate(item.date);
+  return t === null || t >= Date.parse(cutoff) - 2 * 86400000;
+}
 
 const NEGATIVE_HR_TERMS = '-"tuyển dụng" -"cần tuyển" -"we are hiring"';
 const SEEKER_INTENT_VI_EN = '("tìm việc" OR "rải CV" OR "open to work" OR "looking for")';
@@ -60,8 +96,44 @@ const SUPPORTED_PLATFORMS = [
   'github',
   'pdf',
   'gdrive',
-  'portfolio'
+  'portfolio',
+  'personal_web'
 ];
+
+// LinkedIn/Facebook and job boards fill pages 1-6 of any open query; the personal-website
+// query excludes them so real portfolio pages can surface. Kept short: Google reads ~32 words.
+// The portfolio query needs no exclusions: its site: whitelist already leaves them out.
+const NON_PERSONAL_SITES = [
+  'linkedin.com', 'facebook.com', 'github.com', 'topcv.vn', 'vietnamworks.com', 'itviec.com',
+  'careerviet.vn', 'glints.com', 'youtube.com'
+];
+// Wider list, applied to result URLs after the search (costs no query words)
+const BLOCKED_PERSONAL_HOSTS = [
+  ...NON_PERSONAL_SITES,
+  'indeed.com', 'joboko.com', 'timviec365.vn', 'vieclam24h.vn', 'careerlink.vn', 'jobsgo.vn', 'jobstreet.vn',
+  'instagram.com', 'tiktok.com', 'twitter.com', 'x.com', 'threads.net', 'medium.com', 'viblo.asia', 'reddit.com',
+  'quora.com', 'wikipedia.org', 'scribd.com', 'studocu.com', 'easychair.org', 'x-interview.com'
+];
+// Job listings, news and blog articles are not someone's personal site
+const NON_PERSONAL_PATH = /\/(jobs?|j|careers?|tuyen-dung|viec-lam|tin-tuc|news|blog|posts?|tag|category|q-[^/]*-jobs)(\/|\.|$|-)/i;
+
+/** For portfolio/personal_web results: is this URL plausibly a person's own page? */
+function isPersonalPageUrl(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch (_) {
+    return false;
+  }
+  const host = u.hostname.toLowerCase().replace(/^www\./, '');
+  if (BLOCKED_PERSONAL_HOSTS.some((d) => host === d || host.endsWith(`.${d}`))) return false;
+  return !NON_PERSONAL_PATH.test(u.pathname);
+}
+
+const EXCLUDE_NON_PERSONAL = NON_PERSONAL_SITES.map((d) => `-site:${d}`).join(' ');
+const PORTFOLIO_HOSTS =
+  '(site:behance.net OR site:dribbble.com OR site:notion.site OR site:read.cv OR site:github.io OR site:vercel.app OR site:netlify.app OR site:pages.dev)';
+const PERSONAL_WEB_HINTS = '("portfolio" OR "about me" OR "my projects" OR "resume" OR "hire me")';
 
 function stripAccents(str) {
   return String(str || '')
@@ -172,7 +244,11 @@ function buildXrayQuery({
       base = `site:drive.google.com/file/d/ ("CV" OR "Resume" OR "Curriculum Vitae") ${kw} ${sk} ${loc} ${hrFilter}`;
       break;
     case 'portfolio':
-      base = `(site:behance.net OR site:dribbble.com OR site:notion.site OR site:read.cv) ${kw} ${sk} ${lvl} ${loc}`;
+      base = `${PORTFOLIO_HOSTS} ${kw} ${sk} ${lvl} ${loc}`;
+      break;
+    case 'personal_web':
+      // Own-domain personal sites: no site: restriction, portfolio wording, minus social networks/job boards
+      base = `${PERSONAL_WEB_HINTS} ${kw} ${sk} ${lvl} ${loc} ${EXCLUDE_NON_PERSONAL}`;
       break;
     default:
       base = `${kw} ${sk} ${lvl} ${loc} ${isBroad ? '' : SEEKER_INTENT_VI_EN} ${hrFilter}`;
@@ -317,7 +393,9 @@ async function callBrave(query, { freshness = 'month', page = 1 } = {}) {
   }
 
   const params = new URLSearchParams({ q: query, count: String(BRAVE_MAX_COUNT), offset: String(offset) });
+  const cutoff = freshnessCutoff(freshness);
   if (BRAVE_FRESHNESS[freshness]) params.set('freshness', BRAVE_FRESHNESS[freshness]);
+  else if (cutoff) params.set('freshness', `${cutoff}to${new Date().toISOString().slice(0, 10)}`);
 
   const res = await fetch(`${BRAVE_ENDPOINT}?${params.toString()}`, {
     headers: { Accept: 'application/json', 'X-Subscription-Token': key },
@@ -352,7 +430,7 @@ const crypto = require('crypto');
 
 const APIFY_ACTOR_ID = process.env.APIFY_ACTOR_ID || 'kJU4EugkmrVcGRoMm';
 const APIFY_STATE_FILE = path.join(__dirname, '..', 'data', 'apify_keys_state.json');
-const APIFY_TIME_RANGE = { day: 'day', '3days': 'week', week: 'week', month: 'month', '3months': 'year' };
+const APIFY_TIME_RANGE = { day: 'day', '3days': 'week', week: 'week', month: 'month', '3months': 'year', '6months': 'year', year: 'year' };
 const APIFY_PAGE_SIZE = 20; // slice size served per "page" from one actor run
 
 const apifyKeysFile = () =>
@@ -430,8 +508,10 @@ async function runApifyActor(query, freshness) {
   const keys = readApifyKeys();
   if (!keys.length) throw new Error(`Apify: không có key trong ${path.basename(apifyKeysFile())}`);
 
+  // Google honours `after:` exactly, so the newest pages come first instead of on page 8-10
+  const cutoff = freshnessCutoff(freshness);
   const input = {
-    query,
+    query: cutoff ? `${query} after:${cutoff}` : query,
     maxItems: apifyMaxItems(),
     country: process.env.APIFY_COUNTRY || 'vn',
     language: process.env.APIFY_LANGUAGE || 'vi',
@@ -611,6 +691,7 @@ async function executeXraySearch({
 
   const seenUrls = new Set();
   const allRaw = [];
+  let tooOld = 0;
   for (const group of settled) {
     for (const item of group) {
       if (item.error) {
@@ -620,6 +701,10 @@ async function executeXraySearch({
       const normUrl = normalizeUrlForDedup(item.url);
       if (normUrl && seenUrls.has(normUrl)) continue;
       if (normUrl) seenUrls.add(normUrl);
+      if (!isWithinFreshness(item, freshness)) {
+        tooOld++;
+        continue;
+      }
       allRaw.push(item);
     }
   }
@@ -633,6 +718,7 @@ async function executeXraySearch({
     warnings: [...new Set(warnings)],
     brave_usage: getBraveUsage(),
     apify_keys: getApifyStatus(),
+    too_old: tooOld,
     items: allRaw
   };
 }
@@ -642,6 +728,9 @@ module.exports = {
   getApifyStatus,
   SUPPORTED_PLATFORMS,
   FRESHNESS_MAP,
+  NON_PERSONAL_SITES,
+  isPersonalPageUrl,
+  freshnessCutoff,
   DEFAULT_SEARXNG_URL,
   buildXrayQuery,
   executeXraySearch,

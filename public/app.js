@@ -9,6 +9,8 @@ let activePlatformFilter = 'all';
 let lastSavedResults = [];
 let activeDetailItem = null;
 let activeSearchAbort = null;
+let nextSearchCursor = null; // where "Tìm thêm" continues (strategy:page), null when nothing is left
+let lastSearchParams = null; // params of the search "Tìm thêm" continues
 
 const PLATFORM_LABELS = {
   linkedin: 'LinkedIn Post',
@@ -17,7 +19,8 @@ const PLATFORM_LABELS = {
   github: 'GitHub',
   pdf: 'PDF CV',
   gdrive: 'Google Drive',
-  portfolio: 'Portfolio'
+  portfolio: 'Portfolio',
+  personal_web: 'Web cá nhân'
 };
 
 function esc(str) {
@@ -55,6 +58,19 @@ async function api(url, opts = {}) {
   const data = await res.json();
   if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
+}
+
+const LINK_CHECK_LABELS = {
+  ok: { text: '✓ Link đúng nội dung', cls: 'ok' },
+  ok_file: { text: '✓ File PDF thật', cls: 'ok' },
+  login_required: { text: 'Cần đăng nhập để xem', cls: 'muted' },
+  unverified: { text: '? Chưa kiểm tra được', cls: 'muted' }
+};
+
+function renderLinkCheck(check) {
+  if (!check) return '';
+  const l = LINK_CHECK_LABELS[check.status] || { text: check.status, cls: 'muted' };
+  return `<span class="link-check ${l.cls}" title="${esc(check.note || '')}">${esc(l.text)}</span>`;
 }
 
 function renderSkillTags(skills = []) {
@@ -131,6 +147,7 @@ function collectSearchParams() {
     mode: document.getElementById('s-mode').value,
     sort: document.getElementById('s-sort').value,
     limit: document.getElementById('s-limit')?.value || '20',
+    max_pages: document.getElementById('s-pages')?.value || '6',
     only_new: document.getElementById('s-onlynew').checked,
     has_contact: document.getElementById('s-contact').checked,
     has_pdf: document.getElementById('s-haspdf').checked,
@@ -190,6 +207,7 @@ function renderSearchTable() {
       <td>
         ${r.candidate_name ? `<div class="cand-name">${esc(r.candidate_name)}</div>` : ''}
         <a class="cand-link" href="${esc(r.url)}" target="_blank">${esc(r.title)}</a>
+        ${renderLinkCheck(r.link_check)}
         <div class="snippet">${esc(r.snippet)}</div>
         ${renderSkillTags(r.skills)}
       </td>
@@ -273,8 +291,25 @@ function updateSearchStats(data, running = false) {
   renderFacetChips(data.facets);
 }
 
+function normUrl(url) {
+  return String(url || '').trim().split('?')[0].replace(/\/+$/, '').toLowerCase();
+}
+
+function updateLoadMore() {
+  const wrap = document.getElementById('load-more-wrap');
+  const hint = document.getElementById('load-more-hint');
+  wrap.style.display = nextSearchCursor && !activeSearchAbort ? 'block' : 'none';
+  if (nextSearchCursor) {
+    const [, page] = nextSearchCursor.split(':');
+    hint.textContent = `Tiếp tục quét từ trang ${page} (${lastSearchParams?.get('max_pages') || 6} trang mỗi lần)`;
+  }
+}
+
 // Run Search (Live SSE Streaming + Instant Stop)
-async function runSearch() {
+// append=true: "Tìm thêm" — same query, continue from nextSearchCursor, add to the current list
+async function runSearch(append = false) {
+  if (append === true && !nextSearchCursor) return;
+  append = append === true;
   if (activeSearchAbort) {
     activeSearchAbort.abort();
     activeSearchAbort = null;
@@ -289,8 +324,21 @@ async function runSearch() {
   const controller = new AbortController();
   activeSearchAbort = controller;
 
-  lastSearchResults = [];
-  activePlatformFilter = 'all';
+  const loadMoreBtn = document.getElementById('btn-load-more');
+  const qs = append ? new URLSearchParams(lastSearchParams) : collectSearchParams();
+  if (append) qs.set('cursor', nextSearchCursor);
+  else lastSearchParams = new URLSearchParams(qs);
+  const shownUrls = new Set(append ? lastSearchResults.map((r) => normUrl(r.url)) : []);
+  const startCount = append ? lastSearchResults.length : 0;
+  const resumeCursor = append ? nextSearchCursor : null; // restored if this run is stopped
+  nextSearchCursor = null;
+  updateLoadMore();
+  loadMoreBtn.disabled = true;
+
+  if (!append) {
+    lastSearchResults = [];
+    activePlatformFilter = 'all';
+  }
   logBody.innerHTML = '';
   logBody.style.display = 'block';
   document.getElementById('btn-toggle-log').textContent = 'Ẩn log';
@@ -300,16 +348,26 @@ async function runSearch() {
   btn.textContent = 'Đang quét...';
   stopBtn.style.display = 'inline-flex';
 
-  tbody.innerHTML = `
+  if (!append) {
+    tbody.innerHTML = `
     <tr><td colspan="5">
       <div class="loader-wrap">
         <div class="spinner"></div>
         <div>Đang quét X-Ray v2 — kết quả và log sẽ hiển thị liên tục theo từng trang...</div>
       </div>
     </td></tr>`;
+  }
+
+  // Drop results already on screen (another strategy can return the same URL again)
+  const fresh = (list) =>
+    (list || []).filter((r) => {
+      const u = normUrl(r.url);
+      if (shownUrls.has(u)) return false;
+      shownUrls.add(u);
+      return true;
+    });
 
   try {
-    const qs = collectSearchParams();
     const res = await fetch(`/api/cv/search-stream?${qs.toString()}`, {
       signal: controller.signal
     });
@@ -349,19 +407,28 @@ async function runSearch() {
         if (evName === 'log') {
           appendLiveLog(payload.message);
         } else if (evName === 'batch') {
-          if (Array.isArray(payload.added) && payload.added.length > 0) {
-            lastSearchResults.push(...payload.added);
+          const added = fresh(payload.added);
+          if (added.length > 0) {
+            lastSearchResults.push(...added);
             renderSearchTable();
           }
-          updateSearchStats(payload, true);
+          updateSearchStats({ ...payload, total: lastSearchResults.length }, true);
         } else if (evName === 'done') {
           if (Array.isArray(payload.results)) {
-            lastSearchResults = payload.results;
+            // Final, sorted list of this run; earlier runs ("Tìm thêm") stay above it
+            const kept = lastSearchResults.slice(0, startCount);
+            const keptUrls = new Set(kept.map((r) => normUrl(r.url)));
+            lastSearchResults = [...kept, ...payload.results.filter((r) => !keptUrls.has(normUrl(r.url)))];
             renderSearchTable();
           }
-          updateSearchStats(payload, false);
-          logStatus.textContent = `Hoàn tất (${payload.total}/${payload.requested_limit} CV · ${payload.took_ms}ms)`;
-          appendLiveLog(`Hoàn tất: thu được ${payload.total}/${payload.requested_limit} ứng viên trong ${payload.took_ms}ms.`);
+          nextSearchCursor = payload.next_cursor || null;
+          const gained = lastSearchResults.length - startCount;
+          updateSearchStats({ ...payload, total: lastSearchResults.length }, false);
+          logStatus.textContent = `Hoàn tất (+${gained} CV · tổng ${lastSearchResults.length} · ${payload.pages_scanned ?? '?'} trang · ${payload.took_ms}ms)`;
+          appendLiveLog(
+            `Hoàn tất: +${gained} ứng viên (${payload.pages_scanned ?? '?'} trang) trong ${payload.took_ms}ms.` +
+              (nextSearchCursor ? ' Bấm "Tìm thêm" để quét tiếp.' : ' Đã quét hết các chiến lược tìm kiếm.')
+          );
           loadHealth();
         } else if (evName === 'error') {
           throw new Error(payload.error || 'Stream error');
@@ -374,6 +441,7 @@ async function runSearch() {
     }
   } catch (err) {
     if (err.name === 'AbortError') {
+      if (!nextSearchCursor && resumeCursor) nextSearchCursor = resumeCursor;
       logStatus.textContent = `Đã dừng (${lastSearchResults.length} CV)`;
       appendLiveLog(`Đã dừng theo yêu cầu — giữ lại ${lastSearchResults.length} ứng viên đã tìm được.`);
       if (lastSearchResults.length === 0) renderSearchTable();
@@ -391,6 +459,8 @@ async function runSearch() {
     btn.disabled = false;
     btn.textContent = 'Tìm ứng viên';
     stopBtn.style.display = 'none';
+    loadMoreBtn.disabled = false;
+    updateLoadMore();
     loadHealth();
   }
 }
@@ -401,10 +471,11 @@ document.getElementById('btn-stop-search').addEventListener('click', () => {
   }
 });
 
-document.getElementById('btn-run-search').addEventListener('click', runSearch);
-['s-q', 's-skills', 's-loc', 's-exclude', 's-limit'].forEach((id) => {
+document.getElementById('btn-run-search').addEventListener('click', () => runSearch(false));
+document.getElementById('btn-load-more').addEventListener('click', () => runSearch(true));
+['s-q', 's-skills', 's-loc', 's-exclude', 's-limit', 's-pages'].forEach((id) => {
   document.getElementById(id)?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') runSearch();
+    if (e.key === 'Enter') runSearch(false);
   });
 });
 
@@ -611,6 +682,7 @@ function renderDetailContent(item, deepData = null) {
     <div class="detail-card">
       <div class="detail-label">URL nguồn</div>
       <a class="cand-link mono" href="${esc(item.url)}" target="_blank" style="word-break:break-all;font-size:12px;">${esc(item.url)}</a>
+      ${item.link_check ? `<div class="sub-meta" style="margin-top:6px;">${renderLinkCheck(item.link_check)} ${esc(item.link_check.note || '')}</div>` : ''}
     </div>
 
     <div class="detail-card">
