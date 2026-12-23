@@ -319,6 +319,9 @@ const NAME_NOISE_WORDS = /(^|[\s\-_])(cv|resume|résumé|curriculum vitae|profil
 const NAME_LOWERCASE_PARTICLES = new Set(['de', 'da', 'van', 'von', 'der', 'den', 'la', 'le', 'di', 'du', 'dos', 'bin', 'binti']);
 const LOCATION_WORDS = /\b(ho chi minh( city)?|hồ chí minh|hcmc?|ha ?noi|hà nội|da nang|đà nẵng|viet ?nam|việt nam)\b.*$/i;
 
+const NON_NAME_WORDS_RX =
+  /\b(executive|marketing|specialist|officer|assistant|accountant|accounting|sales|staff|coordinator|consultant|director|digital|content|seo|ebook|chapter|lesson|slides?|week|ke toan|nhan vien|chuyen vien|truong phong|thuc tap|tong hop|hanh chinh|nhan su|kinh doanh|tro ly|giam doc|services|consulting|media|position|overview|description|introduction|details|requirements|recruitment|vacancy|opening|opportunit\w*|program|training|policy|template|sample|form)\b/;
+
 /** Reject anything that does not look like a person's name. */
 function sanitizeName(raw) {
   if (!raw) return null;
@@ -352,6 +355,8 @@ function sanitizeName(raw) {
   ) {
     return null;
   }
+  // Non-IT job titles / document words ("Marketing Executive", "Ke Toan Tong Hop", "Digital Marketing Ebook")
+  if (NON_NAME_WORDS_RX.test(normalizeText(n))) return null;
   return n;
 }
 
@@ -526,19 +531,114 @@ function attributeContacts(text, personalEmails, candidateName, platform) {
 
 // PDFs that are clearly not a person's CV: reports, theses, handbooks, official letters, catalogues
 const NOT_CV_DOC_RX =
-  /\b(muc luc|handbook|guide ?book|huong dan|giao trinh|bai giang|luan an|luan van|khoa luan|cong van|quyet dinh|thong bao|ke hoach|bao cao|annual report|report 20\d\d|proceedings|journal|tap chi|hoi thao|conference|lecture notes|catalog(ue)?|brochure|price list|bang gia|ho so nang luc|company profile|de thi|syllabus|tuyen sinh|chuong trinh dao tao|universal registration document|theory|thesis|dissertation|research paper|statutory accounts|offshore)\b/;
-const CV_DOC_RX =
-  /\b(cv|resume|curriculum vitae|ho so (xin viec|ca nhan|ung vien)|so yeu ly lich|work experience|kinh nghiem lam viec|professional experience|education|hoc van|skills|ky nang|objective|muc tieu nghe nghiep)\b/;
+  /\b(muc luc|handbook|guide ?book|huong dan|giao trinh|bai giang|luan an|luan van|khoa luan|cong van|quyet dinh|thong bao|ke hoach|bao cao|annual report|report 20\d\d|proceedings|journal|tap chi|hoi thao|conference|lecture notes|catalog(ue)?|brochure|price list|bang gia|ho so nang luc|company profile|de thi|syllabus|tuyen sinh|chuong trinh dao tao|universal registration document|theory|thesis|dissertation|research paper|statutory accounts|offshore|khoa hoc|course|e-?book|chapter|lessons?|bai \d+|week \d+|tuan \d+|module \d+|slides?|workbook|tai lieu|mau cv|cv mau|cv templates?|job description|mo ta cong viec|jd)\b/;
+// The file says it is a CV (title or file name)
+const CV_TITLE_RX = /\b(cv|resume|curriculum vitae|so yeu ly lich|ho so (xin viec|ca nhan|ung vien))\b/;
+// Sections a CV has; one generic word ("skills", "education") alone is not enough without a name
+const CV_SECTION_RXS = [
+  /\b(cv|resume|curriculum vitae|so yeu ly lich)\b/,
+  /\b(work experience|professional experience|employment history|experience|kinh nghiem)\b/,
+  /\b(education|hoc van|trinh do|bang cap)\b/,
+  /\b(skills|ky nang)\b/,
+  /\b(objective|muc tieu nghe nghiep|summary|about me|gioi thieu ban than)\b/,
+  /\b(certificat\w*|chung chi|awards?|giai thuong|references|nguoi tham chieu|hobbies|so thich)\b/,
+  /\b(date of birth|ngay sinh|gioi tinh|gender)\b/
+];
+// Employer-side wording of a job description (JD); two of them, or one strong one, mean "not a CV"
+const JD_STRONG_RX = /\b(job description|mo ta cong viec|what we offer|why join us|quyen loi duoc huong|che do dai ngo|hinh thuc ung tuyen|ung tuyen ngay|apply now)\b/;
+const JD_MARKER_RXS = [
+  /\b(requirements?|qualifications)\b/,
+  /\b(responsibilities)\b.*\b(requirements?|benefits)\b/,
+  /\b(benefits|quyen loi|phuc loi)\b/,
+  /\b(yeu cau (cong viec|ung vien)|yeu cau)\b\s*:/,
+  /\b(salary range|luong thang 13|13th salary|bhxh|bao hiem xa hoi|thuong tet)\b/,
+  /\b(nop ho so|han nop|gui cv)\b/
+];
+// Course material / teaching text
+const LEARNING_TEXT_RX = /\b(learning objectives?|you will learn|skills you will gain|muc tieu (bai hoc|mon hoc|khoa hoc)|sau khi hoc|hoc vien se)\b/;
+const IT_JOB_TITLE_RX = /\b(developer|engineer|designer|analyst|tester|qa|qc|devops|architect|programmer|lap trinh vien|ky su)\b/;
 
-/** For pdf/gdrive results: does this file look like a person's CV? */
-function looksLikeCvDocument(normTitle, normText, rawUrl, candidateName, hasContact) {
-  if (NOT_CV_DOC_RX.test(normTitle) || NOT_CV_DOC_RX.test(normalizeText(decodeURIComponent(rawUrl || '')))) return false;
-  if (CV_DOC_RX.test(`${normTitle} ${normText} ${normalizeText(rawUrl)}`)) return true;
-  // No CV wording: accept a named file with contact details or a job title ("PHAM GIA BAO - Fullstack Developer")
-  return Boolean(
-    candidateName &&
-      (hasContact || /\b(developer|engineer|designer|analyst|tester|qa|qc|devops|architect|programmer|lap trinh vien|ky su)\b/.test(normTitle))
-  );
+/**
+ * For pdf/gdrive results: does this file look like a person's CV?
+ * `titleMatchesQuery`: the title carries the searched keyword ("Tran Minh Anh - Ke toan" for "Kế toán").
+ */
+function looksLikeCvDocument(normTitle, normText, rawUrl, candidateName, hasContact, titleMatchesQuery = false) {
+  let normUrl = '';
+  try {
+    normUrl = normalizeText(decodeURIComponent(rawUrl || ''));
+  } catch (_) {
+    normUrl = normalizeText(rawUrl || '');
+  }
+  const fileName = normUrl.split('?')[0].split('/').pop() || '';
+  if (NOT_CV_DOC_RX.test(normTitle) || NOT_CV_DOC_RX.test(normUrl)) return false;
+
+  const text = `${normTitle} ${normText}`;
+  const jdHits = JD_MARKER_RXS.filter((rx) => rx.test(text)).length;
+  if (JD_STRONG_RX.test(text) || jdHits >= 2 || LEARNING_TEXT_RX.test(text)) return false;
+
+  // "_" counts as a word character for \b, so split file-style titles first ("marketing_resume.pdf")
+  const spaced = (v) => v.replace(/[-_.]+/g, ' ');
+  if (CV_TITLE_RX.test(spaced(normTitle)) || CV_TITLE_RX.test(spaced(fileName))) return true;
+
+  const sections = CV_SECTION_RXS.filter((rx) => rx.test(normText)).length;
+  if (candidateName) {
+    // A named file: contact details, a CV section, the searched job in the title, or an IT job title
+    // ...but with employer wording ("Requirements:") only contact details make it a CV
+    if (jdHits >= 1) return hasContact;
+    return Boolean(hasContact || sections >= 1 || titleMatchesQuery || IT_JOB_TITLE_RX.test(normTitle));
+  }
+  // No name: needs real CV structure and no employer wording at all
+  return jdHits === 0 && ((hasContact && sections >= 1) || sections >= 2);
+}
+
+// Not a candidate on profile/post sources: course ads, promotions, articles, resource repos
+const PROMO_TEXT_RX =
+  /\b(khoa hoc|dang ky ngay|dang ky khoa|hoc phi|uu dai|khuyen mai|giam \d+ ?%|giam gia|flash sale|webinar|livestream|xu huong|bi quyet|top \d+|tuyen sinh|free course|sign up|register now|enroll|trends? \d{4}|\d+ (tips|ways|xu huong|cach|meo))\b/;
+const RESOURCE_REPO_RX =
+  /(^|[\s/:_-])awesome([\s:_-]|$)|curated list|collection of|boilerplate|starter( kit)?\b|\btemplates?\b|\btutorials?\b|cheat ?sheet|\broadmap\b|interview questions/;
+
+/**
+ * Profile/post sources (not pdf/gdrive): is this clearly not a person looking for work?
+ * Only for results without a candidate name and without job-seeking wording.
+ */
+function looksLikeNonCandidate(platform, normTitle, normText, rawUrl, candidateName, hasIntentSignal) {
+  if (candidateName || hasIntentSignal) return false;
+  if (platform === 'linkedin' && /linkedin\.com\/pulse\//i.test(rawUrl)) return true; // articles
+  if (platform === 'github' && RESOURCE_REPO_RX.test(normTitle)) return true;
+  return PROMO_TEXT_RX.test(`${normTitle} ${normText}`);
+}
+
+/* Whole-word matching of search terms (accent-insensitive): "Java" must not match "JavaScript", "AI" not "mail" */
+function termRegex(term) {
+  const t = normalizeText(term).trim();
+  if (!t) return null;
+  const esc = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '[\\s\\-_]+');
+  const head = /^[a-z0-9]/.test(t) ? '(?<![a-z0-9])' : '';
+  const tail = /[a-z0-9]$/.test(t) ? '(?:e?s|js|ers?|ing)?(?![a-z0-9])' : '';
+  return new RegExp(head + esc + tail);
+}
+
+function termMatches(normText, term) {
+  const rx = termRegex(term);
+  return Boolean(rx && rx.test(normText));
+}
+
+/**
+ * Keyword -> alternatives, each a list of words that must all appear.
+ * "Digital Marketing" -> [[digital, marketing]]; "React OR Vue" -> [[react], [vue]]; "Kế toán, Excel" -> [[ke, toan, excel]]
+ */
+function keywordAlternatives(keyword) {
+  const raw = String(keyword || '').trim();
+  if (!raw) return [];
+  return raw
+    .split(/\s+OR\s+|\|/)
+    .map((alt) =>
+      alt
+        .split(/[,\s]+/)
+        .map((s) => s.replace(/["()]/g, '').trim())
+        .filter((s) => s.length >= 2 && !/^(or|and)$/i.test(s))
+    )
+    .filter((alt) => alt.length > 0);
 }
 
 function analyzeCandidate(item, searchContext = {}) {
@@ -619,14 +719,8 @@ function analyzeCandidate(item, searchContext = {}) {
   intentScore = Math.max(0, Math.min(45, intentScore));
 
   // 2. Query Relevance Analysis (0 - 25 pts)
-  const queryTerms = [];
-  if (searchContext.keyword) {
-    String(searchContext.keyword)
-      .split(/[,|\s]+/)
-      .map((s) => s.replace(/["()]/g, '').trim())
-      .filter((s) => s.length >= 2 && !/^(or|and)$/i.test(s))
-      .forEach((s) => queryTerms.push(s));
-  }
+  const kwAlternatives = keywordAlternatives(searchContext.keyword);
+  const queryTerms = [...new Set(kwAlternatives.flat())];
   const requestedSkills = Array.isArray(searchContext.skills)
     ? searchContext.skills
     : String(searchContext.skills || '')
@@ -638,19 +732,27 @@ function analyzeCandidate(item, searchContext = {}) {
   let relevanceScore = 15; // default when no searchContext (e.g. /ingest)
   const matchedQueryTerms = [];
 
+  const normTitleText = normalizeText(item.title || '');
+  // null = no keyword given (/ingest); otherwise every word of at least one alternative must appear
+  let keywordMatched = null;
+  let titleMatchesQuery = false;
+
   if (allTargets.length > 0) {
     const normWithUrl = normalizeText(`${rawCombined} ${item.url || item.source_url || ''}`);
     for (const t of allTargets) {
-      if (normWithUrl.includes(normalizeText(t))) {
+      if (termMatches(normWithUrl, t)) {
         matchedQueryTerms.push(t);
       }
     }
     const ratio = matchedQueryTerms.length / allTargets.length;
     relevanceScore = Math.round(ratio * 25);
     // Title match bonus
-    const normTitle = normalizeText(item.title || '');
-    if (allTargets.some((t) => normTitle.includes(normalizeText(t)))) {
+    if (allTargets.some((t) => termMatches(normTitleText, t))) {
       relevanceScore = Math.min(25, relevanceScore + 4);
+    }
+    if (kwAlternatives.length > 0) {
+      keywordMatched = kwAlternatives.some((alt) => alt.every((t) => termMatches(normWithUrl, t)));
+      titleMatchesQuery = kwAlternatives.some((alt) => alt.every((t) => termMatches(normTitleText, t)));
     }
   }
 
@@ -688,12 +790,13 @@ function analyzeCandidate(item, searchContext = {}) {
 
   const isFile = item.platform === 'pdf' || item.platform === 'gdrive';
   let isCvDocument = null;
+  let isNonCandidate = false;
   if (isFile) {
-    try {
-      isCvDocument = looksLikeCvDocument(normalizeText(item.title || ''), normCombined, rawUrlStr, candidateName, hasContact);
-    } catch (_) {
-      isCvDocument = looksLikeCvDocument(normalizeText(item.title || ''), normCombined, '', candidateName, hasContact);
-    }
+    isCvDocument = looksLikeCvDocument(normTitleText, normCombined, rawUrlStr, candidateName, hasContact, titleMatchesQuery);
+  } else {
+    // Job-seeking wording; "ứng tuyển" / "gửi CV" also appear in ads, so they do not count here
+    const hasIntentSignal = matchedSignals.some((l) => !['Direct CV File', 'ứng tuyển', 'gửi CV'].includes(l));
+    isNonCandidate = looksLikeNonCandidate(item.platform, normTitleText, normCombined, rawUrlStr, candidateName, hasIntentSignal);
   }
 
   let statusTag = 'Mở (Cần kiểm tra)';
@@ -721,6 +824,10 @@ function analyzeCandidate(item, searchContext = {}) {
     is_likely_hired: isLikelyHired,
     // pdf/gdrive only: false = a document that is not a CV (report, thesis, handbook...); null for other sources
     is_cv_document: isCvDocument,
+    // profile/post sources only: true = course ad, promotion, article or resource repo, not a person
+    is_non_candidate: isNonCandidate,
+    // false = the searched keyword (all its words) is not in the result; null when no keyword was given
+    keyword_matched: keywordMatched,
     seniority,
     experience_years: expYears,
     skills,

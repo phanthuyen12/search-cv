@@ -21,15 +21,37 @@ const maxBody = () => parseInt(process.env.REQUEST_LOG_MAX_BODY || '2000', 10);
 
 let stream = null;
 let streamPath = null;
+let failedPath = null; // a log file that could not be opened: fall back to the console, don't retry per request
+
+function logFileError(full, err) {
+  failedPath = full;
+  console.error(`[api-request] Không ghi được file log ${full}: ${err.message} — chuyển sang in ra console.`);
+}
+
 function getStream() {
   const file = String(process.env.REQUEST_LOG_FILE ?? 'logs/api-requests.log').trim();
   if (!file) return null;
   const full = path.isAbsolute(file) ? file : path.join(ROOT, file);
   if (stream && streamPath === full) return stream;
-  fs.mkdirSync(path.dirname(full), { recursive: true });
-  stream = fs.createWriteStream(full, { flags: 'a' });
-  streamPath = full;
-  return stream;
+  if (failedPath === full) return null;
+  try {
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    const s = fs.createWriteStream(full, { flags: 'a' });
+    // Without a listener an open/write error (EACCES, ENOSPC...) would be thrown and kill the process
+    s.on('error', (err) => {
+      if (stream === s) {
+        stream = null;
+        streamPath = null;
+      }
+      logFileError(full, err);
+    });
+    stream = s;
+    streamPath = full;
+    return stream;
+  } catch (err) {
+    logFileError(full, err);
+    return null;
+  }
 }
 
 /** "cvhub_abcdef...1234" -> "cvhub_ab…1234" so you can tell keys apart without leaking them. */
@@ -69,7 +91,8 @@ function write(entry) {
   else console.log(`[api-request] ${line}`);
 }
 
-/** Express middleware: put it after express.json() so the body is parsed. */
+/** Express middleware. The body is read when the response finishes, so it is already parsed even if
+ * the middleware is registered before express.json() (as server.js does, to log malformed JSON too). */
 function requestLogger(req, res, next) {
   if (!enabled() || !req.path.startsWith('/api/')) return next();
 
@@ -84,33 +107,43 @@ function requestLogger(req, res, next) {
   };
 
   res.on('finish', () => {
-    const viaApiKey = Boolean(req.headers['x-api-key'] || req.query.api_key);
-    const hubSession = Boolean(auth.getSession(req));
-    // client scope: skip the Hub's own calls (logged-in cookie, no key). Calls with no key and
-    // no session are still logged: those are the callers who don't know how to authenticate.
-    if (scope() !== 'all' && hubSession && !viaApiKey) return;
-
-    const isLogin = req.path === '/api/auth/login';
-    const logBody = process.env.REQUEST_LOG_BODY !== 'false' && !isLogin;
-    write({
-      time: new Date().toISOString(),
-      ip: req.ip,
-      method: req.method,
-      path: req.path,
-      query: Object.keys(req.query || {}).length ? maskObject(req.query) : undefined,
-      body: logBody ? bodyPreview(req.body) : undefined,
-      content_type: req.headers['content-type'],
-      api_key: viaApiKey ? maskKey(req.headers['x-api-key'] || req.query.api_key) : undefined,
-      client: req.clientName || (hubSession ? 'hub' : undefined),
-      user_agent: req.headers['user-agent'],
-      origin: req.headers.origin || req.headers.referer,
-      status: res.statusCode,
-      ms: Date.now() - started,
-      error: errorMessage
-    });
+    // Runs outside Express's error handling: anything thrown here would crash the whole server
+    try {
+      writeEntry(req, res, started, errorMessage);
+    } catch (err) {
+      console.error(`[api-request] Lỗi khi ghi log: ${err.message}`);
+    }
   });
 
   next();
+}
+
+/** Build and write one log line (called when the response has finished). */
+function writeEntry(req, res, started, errorMessage) {
+  const viaApiKey = Boolean(req.headers['x-api-key'] || req.query.api_key);
+  const hubSession = Boolean(auth.getSession(req));
+  // client scope: skip the Hub's own calls (logged-in cookie, no key). Calls with no key and
+  // no session are still logged: those are the callers who don't know how to authenticate.
+  if (scope() !== 'all' && hubSession && !viaApiKey) return;
+
+  const isLogin = req.path === '/api/auth/login';
+  const logBody = process.env.REQUEST_LOG_BODY !== 'false' && !isLogin;
+  write({
+    time: new Date().toISOString(),
+    ip: req.ip,
+    method: req.method,
+    path: req.path,
+    query: Object.keys(req.query || {}).length ? maskObject(req.query) : undefined,
+    body: logBody ? bodyPreview(req.body) : undefined,
+    content_type: req.headers['content-type'],
+    api_key: viaApiKey ? maskKey(req.headers['x-api-key'] || req.query.api_key) : undefined,
+    client: req.clientName || (hubSession ? 'hub' : undefined),
+    user_agent: req.headers['user-agent'],
+    origin: req.headers.origin || req.headers.referer,
+    status: res.statusCode,
+    ms: Date.now() - started,
+    error: errorMessage
+  });
 }
 
 module.exports = { requestLogger };

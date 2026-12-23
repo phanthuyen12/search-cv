@@ -128,7 +128,7 @@ const swaggerSpec = {
           { name: 'save', in: 'query', schema: { type: 'boolean', default: false }, description: 'Tự động lưu kết quả vào DB' },
           { name: 'page', in: 'query', schema: { type: 'integer', default: 1, minimum: 1 }, description: 'Trang bắt đầu quét' },
           { name: 'limit', in: 'query', schema: { type: 'integer', default: 20, minimum: 1 }, description: 'Số lượng ứng viên sạch muốn nhận — dừng khi đủ hoặc đã quét max_pages trang' },
-          { name: 'max_pages', in: 'query', schema: { type: 'integer', default: 6, minimum: 1, maximum: 50 }, description: 'Số trang tối đa quét mỗi lần gọi (mặc định 6, đổi bằng SEARCH_MAX_PAGES)' },
+          { name: 'max_pages', in: 'query', schema: { type: 'integer', default: 3, minimum: 1, maximum: 50 }, description: 'Số trang tối đa quét mỗi lần gọi (mặc định 3, đổi bằng SEARCH_MAX_PAGES)' },
           { name: 'cursor', in: 'query', schema: { type: 'string', example: '0:7' }, description: 'Tìm thêm: truyền next_cursor của lần gọi trước để quét tiếp (has_more=false là đã hết)' },
           { name: 'nocache', in: 'query', schema: { type: 'boolean', default: false }, description: 'Bỏ qua Search Cache' },
           { name: 'verify', in: 'query', schema: { type: 'boolean', default: true }, description: 'Mở thử từng link: bỏ link chết / sai nội dung / Drive khoá quyền. Mỗi kết quả có link_check.status (ok, ok_file, login_required, unverified)' }

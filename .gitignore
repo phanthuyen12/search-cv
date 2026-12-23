@@ -22,3 +22,7 @@ node_modules/
 
 # PM2 logs
 logs/
+
+# DDGS sidecar virtualenv
+ddgs-service/.venv/
+__pycache__/

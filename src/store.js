@@ -157,7 +157,7 @@ function querySaved({
   if (sort === 'newest') {
     filtered.sort((a, b) => Date.parse(b.created_at || 0) - Date.parse(a.created_at || 0));
   } else if (sort === 'experience') {
-    filtered.sort((a, b) => (b.experience_years || -1) - (a.experience_years || -1));
+    filtered.sort((a, b) => (b.experience_years ?? -1) - (a.experience_years ?? -1)); // 0 years is known, null is not
   } else {
     filtered.sort((a, b) => (b.active_score || 0) - (a.active_score || 0));
   }
@@ -231,7 +231,10 @@ function isDuplicate(candidate, seenIndex) {
 }
 
 function csvCell(val) {
-  const str = String(val ?? '').replace(/\r?\n/g, ' ');
+  let str = String(val ?? '').replace(/\r\n|[\r\n]/g, ' ');
+  // Text scraped from the web is untrusted: a cell starting with = + - @ (or tab / CR) runs as a formula
+  // in Excel / Google Sheets (CSV injection). A leading apostrophe makes it plain text.
+  if (typeof val === 'string' && /^[=+\-@\t\r]/.test(str)) str = `'${str}`;
   if (/[",]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
   return str;
 }

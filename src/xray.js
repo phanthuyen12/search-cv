@@ -9,7 +9,8 @@ const path = require('path');
 const cache = require('./cache');
 
 const REQUEST_TIMEOUT_MS = parseInt(process.env.SEARCH_TIMEOUT_MS || '15000', 10);
-const CACHE_TTL_MS = parseInt(process.env.SEARCH_CACHE_TTL_MS || String(15 * 60 * 1000), 10);
+// CVs online change slowly: a long cache keeps repeated searches from hitting the engines again
+const CACHE_TTL_MS = parseInt(process.env.SEARCH_CACHE_TTL_MS || String(12 * 60 * 60 * 1000), 10);
 const DEFAULT_SEARXNG_URL = (process.env.SEARXNG_URL || 'http://localhost:8888').replace(/\/+$/, '');
 
 // days: exact window. Google gets it as `after:YYYY-MM-DD`, Brave as a custom date range,
@@ -270,10 +271,20 @@ async function fetchSearXNGPage(baseUrl, query, { searxTimeRange, pageno, hl }) 
   });
   if (searxTimeRange) params.set('time_range', searxTimeRange);
 
-  const res = await fetch(`${baseUrl}/search?${params.toString()}`, {
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-  });
+  let res;
+  try {
+    res = await fetch(`${baseUrl}/search?${params.toString()}`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    });
+  } catch (err) {
+    // Node's bare "fetch failed" says nothing; name the engine, its URL and the likely fix
+    const why =
+      err.name === 'TimeoutError'
+        ? `quá ${Math.round(REQUEST_TIMEOUT_MS / 1000)}s không phản hồi`
+        : `không kết nối được (${err.cause?.code || err.cause?.message || err.message})`;
+    throw new Error(`SearXNG ${baseUrl} ${why} — kiểm tra SearXNG đã chạy chưa (docker compose up -d)`);
+  }
 
   if (!res.ok) {
     const txt = await res.text();
@@ -283,7 +294,16 @@ async function fetchSearXNGPage(baseUrl, query, { searxTimeRange, pageno, hl }) 
   }
 
   const data = await res.json();
-  return (data.results || [])
+  const results = data.results || [];
+  // SearXNG answers 200 even when the engines refused it; "no results + CAPTCHA/429" means blocked
+  const unresponsive = Array.isArray(data.unresponsive_engines) ? data.unresponsive_engines : [];
+  if (!results.length && unresponsive.some(([, why]) => BLOCK_RX.test(String(why || '')))) {
+    const list = unresponsive.map(([name, why]) => `${name} (${why})`).join(', ');
+    const err = new Error(`SearXNG bị chặn: ${list}`);
+    err.blocked = true;
+    throw err;
+  }
+  return results
     .filter((item) => /^https?:\/\/[a-z0-9.-]+\.[a-z]{2,}/i.test(String(item.url || '')))
     .map((item) => ({
       title: item.title || '',
@@ -330,6 +350,108 @@ async function callSearXNG(query, { freshness = 'month', num = 25, page = 1, hl 
 }
 
 /* ------------------------------------------------------------------ */
+/* Anti-blocking                                                        */
+/* 1. Throttle: providers that scrape engines from this server's IP     */
+/*    (SearXNG, DDGS) run at most SEARCH_CONCURRENCY queries at once,   */
+/*    with a random SEARCH_DELAY_MIN_MS..MAX_MS gap between starts.     */
+/* 2. Circuit breaker: a provider answering CAPTCHA / 429 / 403 is      */
+/*    paused SEARCH_BLOCK_COOLDOWN_MIN minutes (doubling per repeat, up */
+/*    to SEARCH_BLOCK_COOLDOWN_MAX_MIN); timeouts pause it after 2 in a */
+/*    row. Paused providers are skipped, so the next one answers at once. */
+/* ------------------------------------------------------------------ */
+const BLOCK_RX = /captcha|too many requests|rate.?limit|access denied|forbidden|suspended|\b429\b|\b403\b/i;
+const intEnv = (name, def) => {
+  const n = parseInt(process.env[name] ?? '', 10);
+  return Number.isFinite(n) && n >= 0 ? n : def;
+};
+const scrapeConcurrency = () => Math.max(1, intEnv('SEARCH_CONCURRENCY', 2));
+const delayMinMs = () => intEnv('SEARCH_DELAY_MIN_MS', 1000);
+const delayMaxMs = () => Math.max(delayMinMs(), intEnv('SEARCH_DELAY_MAX_MS', 3000));
+const blockCooldownMs = () => intEnv('SEARCH_BLOCK_COOLDOWN_MIN', 15) * 60 * 1000;
+const blockCooldownMaxMs = () => Math.max(blockCooldownMs(), intEnv('SEARCH_BLOCK_COOLDOWN_MAX_MIN', 60) * 60 * 1000);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** At most N calls at once, and a random gap between call starts (shared by every search in this process). */
+function createThrottle() {
+  let active = 0;
+  let nextStartAt = 0;
+  const waiters = [];
+  async function acquire() {
+    while (active >= scrapeConcurrency()) await new Promise((r) => waiters.push(r));
+    active++;
+    const now = Date.now();
+    const startAt = Math.max(now, nextStartAt);
+    nextStartAt = startAt + delayMinMs() + Math.random() * (delayMaxMs() - delayMinMs());
+    if (startAt > now) await sleep(startAt - now);
+  }
+  function release() {
+    active--;
+    const next = waiters.shift();
+    if (next) next();
+  }
+  return async (fn) => {
+    await acquire();
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+}
+
+const breakers = new Map(); // provider -> { strikes, softStrikes, openUntil, reason }
+const PROVIDER_LABELS = { searxng: 'SearXNG', ddgs: 'DDGS', brave: 'Brave', apify: 'Apify' };
+
+/** 'hard' = the engine refused us (CAPTCHA/429/403); 'soft' = timeout; null = any other error */
+function blockKind(err) {
+  const msg = String(err?.message || '');
+  if (err?.blocked || err?.status === 429 || err?.status === 403 || BLOCK_RX.test(msg)) return 'hard';
+  if (/không phản hồi|timeout|timed out/i.test(msg)) return 'soft';
+  return null;
+}
+
+function breakerOpen(name) {
+  const b = breakers.get(name);
+  return b && b.openUntil > Date.now() ? b : null;
+}
+
+function recordFailure(name, err) {
+  const kind = blockKind(err);
+  if (!kind) return;
+  const b = breakers.get(name) || { strikes: 0, softStrikes: 0, openUntil: 0, reason: '' };
+  if (kind === 'soft' && ++b.softStrikes < 2) {
+    breakers.set(name, b);
+    return;
+  }
+  b.strikes++;
+  b.softStrikes = 0;
+  b.openUntil = Date.now() + Math.min(blockCooldownMs() * 2 ** (b.strikes - 1), blockCooldownMaxMs());
+  b.reason = String(err.message || '').slice(0, 160);
+  breakers.set(name, b);
+}
+
+function recordSuccess(name) {
+  breakers.delete(name);
+}
+
+function pausedMessage(name, b) {
+  const until = new Date(b.openUntil).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+  return `${PROVIDER_LABELS[name] || name} tạm ngưng tới ${until} vì bị chặn (${b.reason}) — dùng nguồn khác`;
+}
+
+/** Paused providers, for /api/health */
+function getProviderStatus() {
+  const out = {};
+  for (const name of Object.keys(PROVIDER_LABELS)) {
+    const b = breakerOpen(name);
+    out[name] = b ? { paused: true, until: new Date(b.openUntil).toISOString(), reason: b.reason } : { paused: false };
+  }
+  return out;
+}
+
+const throttles = { searxng: createThrottle(), ddgs: createThrottle() };
+
+/* ------------------------------------------------------------------ */
 /* Brave Search API provider                                           */
 /* ------------------------------------------------------------------ */
 const BRAVE_ENDPOINT = 'https://api.search.brave.com/res/v1/web/search';
@@ -342,7 +464,7 @@ const braveKey = () => String(process.env.BRAVE_API_KEY || '').trim();
 const braveMonthlyLimit = () => parseInt(process.env.BRAVE_MONTHLY_LIMIT || '900', 10);
 const searchProvider = () => {
   const p = String(process.env.SEARCH_PROVIDER || 'auto').trim().toLowerCase();
-  return ['auto', 'searxng', 'brave', 'apify'].includes(p) ? p : 'auto';
+  return ['auto', 'searxng', 'ddgs', 'brave', 'apify'].includes(p) ? p : 'auto';
 };
 const fallbackMinResults = () => parseInt(process.env.BRAVE_FALLBACK_MIN_RESULTS || '3', 10);
 
@@ -584,13 +706,76 @@ async function callApify(query, { freshness = 'month', page = 1 } = {}) {
 }
 
 /* ------------------------------------------------------------------ */
+/* DDGS sidecar provider (ddgs-service/app.py, Python `ddgs` library)   */
+/* Free metasearch over DuckDuckGo, Brave, Mojeek, Yahoo, Startpage...  */
+/* ------------------------------------------------------------------ */
+const DEFAULT_DDGS_URL = 'http://127.0.0.1:8899';
+const DDGS_TIMELIMIT = { day: 'd', '3days': 'w', week: 'w', month: 'm', '3months': 'y', '6months': 'y', year: 'y' };
+const ddgsUrl = () => String(process.env.DDGS_URL || DEFAULT_DDGS_URL).trim().replace(/\/+$/, '');
+const ddgsEnabled = () => String(process.env.DDGS_ENABLED || 'true').trim().toLowerCase() !== 'false';
+// ddgs queries several engines per request, so it gets more time than a single engine
+const ddgsTimeoutMs = () => parseInt(process.env.DDGS_TIMEOUT_MS || '30000', 10);
+
+async function callDdgs(query, { freshness = 'month', num = 25, page = 1 } = {}) {
+  const baseUrl = ddgsUrl();
+  const params = new URLSearchParams({
+    q: query,
+    page: String(Math.max(page, 1)),
+    max_results: String(Math.min(Math.max(num, 10), 50))
+  });
+  if (DDGS_TIMELIMIT[freshness]) params.set('timelimit', DDGS_TIMELIMIT[freshness]);
+  if (process.env.DDGS_BACKENDS) params.set('backend', process.env.DDGS_BACKENDS);
+  if (process.env.DDGS_REGION) params.set('region', process.env.DDGS_REGION);
+
+  let res;
+  try {
+    res = await fetch(`${baseUrl}/search?${params.toString()}`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(ddgsTimeoutMs())
+    });
+  } catch (err) {
+    const why =
+      err.name === 'TimeoutError'
+        ? `quá ${Math.round(ddgsTimeoutMs() / 1000)}s không phản hồi`
+        : `không kết nối được (${err.cause?.code || err.cause?.message || err.message})`;
+    throw new Error(
+      `DDGS ${baseUrl} ${why} — kiểm tra ddgs-service đã chạy chưa (docker compose up -d ddgs hoặc pm2 start ecosystem.config.js)`
+    );
+  }
+
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (_) {
+    /* non-JSON body */
+  }
+  if (!res.ok) {
+    const err = new Error(`DDGS ${res.status}: ${String(data?.error || 'lỗi không rõ').slice(0, 140)}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  return (data?.results || [])
+    .filter((item) => /^https?:\/\/[a-z0-9.-]+\.[a-z]{2,}/i.test(String(item.url || '')))
+    .map((item) => ({
+      title: item.title || '',
+      url: item.url || '',
+      snippet: item.snippet || '',
+      date: item.date || null
+    }));
+}
+
+/* ------------------------------------------------------------------ */
 /* Provider routing                                                     */
-/* SEARCH_PROVIDER = auto | searxng | brave | apify                     */
-/* auto: SearXNG first, then each provider in SEARCH_FALLBACK_ORDER     */
-/*       (default "apify,brave") while results < BRAVE_FALLBACK_MIN_RESULTS */
+/* SEARCH_PROVIDER = auto | searxng | ddgs | brave | apify              */
+/* auto: SearXNG first, then DDGS (free; skip with DDGS_ENABLED=false), */
+/*       then each provider in SEARCH_FALLBACK_ORDER (default           */
+/*       "apify,brave") while results < BRAVE_FALLBACK_MIN_RESULTS.     */
+/*       Listing "ddgs" in SEARCH_FALLBACK_ORDER sets its position.     */
 /* ------------------------------------------------------------------ */
 const PROVIDERS = {
-  searxng: { enabled: () => true, call: (q, o) => callSearXNG(q, o) },
+  searxng: { enabled: () => true, call: (q, o) => throttles.searxng(() => callSearXNG(q, o)) },
+  ddgs: { enabled: () => ddgsEnabled(), call: (q, o) => throttles.ddgs(() => callDdgs(q, o)) },
   apify: { enabled: () => readApifyKeys().length > 0, call: (q, o) => callApify(q, o) },
   brave: { enabled: () => Boolean(braveKey()), call: (q, o) => callBrave(q, o) }
 };
@@ -602,7 +787,9 @@ function providerChain() {
     .split(',')
     .map((p) => p.trim().toLowerCase())
     .filter((p) => PROVIDERS[p] && p !== 'searxng');
-  return ['searxng', ...new Set(order)];
+  // DDGS is free, so it goes before the paid providers unless SEARCH_FALLBACK_ORDER places it
+  const free = ddgsEnabled() && !order.includes('ddgs') ? ['ddgs'] : [];
+  return ['searxng', ...free, ...new Set(order)];
 }
 
 async function searchWithProviders(query, { freshness, num, page }) {
@@ -620,8 +807,14 @@ async function searchWithProviders(query, { freshness, num, page }) {
       if (chain.length === 1) throw new Error(`${name}: chưa cấu hình key`);
       continue;
     }
+    const paused = breakerOpen(name);
+    if (paused) {
+      errors.push(pausedMessage(name, paused));
+      continue;
+    }
     try {
       const items = await provider.call(query, { freshness, num, page });
+      recordSuccess(name);
       used.push(name);
       for (const item of items) {
         const norm = normalizeUrlForDedup(item.url);
@@ -630,6 +823,7 @@ async function searchWithProviders(query, { freshness, num, page }) {
         merged.push(item);
       }
     } catch (err) {
+      recordFailure(name, err);
       errors.push(err.message);
     }
   }
@@ -654,7 +848,7 @@ async function executeXraySearch({
 }) {
   const uniquePlatforms = [...new Set(platforms.filter(Boolean))];
   const queriesUsed = {};
-  const providerStats = { searxng: 0, apify: 0, brave: 0 };
+  const providerStats = { searxng: 0, ddgs: 0, apify: 0, brave: 0 };
   const warnings = [];
   let cachedCount = 0;
 
@@ -724,6 +918,7 @@ async function executeXraySearch({
 }
 
 module.exports = {
+  getProviderStatus,
   getBraveUsage,
   getApifyStatus,
   SUPPORTED_PLATFORMS,
@@ -732,6 +927,7 @@ module.exports = {
   isPersonalPageUrl,
   freshnessCutoff,
   DEFAULT_SEARXNG_URL,
+  DEFAULT_DDGS_URL,
   buildXrayQuery,
   executeXraySearch,
   stripAccents

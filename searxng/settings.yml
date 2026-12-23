@@ -30,3 +30,9 @@ engines:
     disabled: false
   - name: github
     disabled: false
+  # extra engines that honour site: (X-Ray queries)
+  - name: yandex
+    disabled: false
+  - name: mojeek
+    disabled: false
+    inactive: false

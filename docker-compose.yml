@@ -15,3 +15,18 @@ services:
       - CHOWN
       - SETGID
       - SETUID
+
+  # DDGS metasearch sidecar (DuckDuckGo, Brave, Mojeek, Yahoo, Startpage... via the `ddgs` library)
+  ddgs:
+    build: ./ddgs-service
+    container_name: cv-search-ddgs
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8899:8899"
+    environment:
+      - DDGS_BACKENDS=duckduckgo,brave,mojeek,yahoo,startpage,bing,google,yandex
+      - DDGS_REGION=vn-vi
+      # optional: http://user:pass@host:port, socks5://..., or "tb" (Tor Browser) when the server IP gets CAPTCHA/429
+      - DDGS_PROXY=${DDGS_PROXY:-}
+    cap_drop:
+      - ALL

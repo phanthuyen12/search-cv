@@ -5,7 +5,9 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "dev": "node --watch src/server.js"
+    "dev": "node --watch src/server.js",
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.js\"",
+    "test:ddgs": "ddgs-service/.venv/bin/python -m unittest discover -s ddgs-service -v"
   },
   "dependencies": {
     "cors": "^2.8.5",

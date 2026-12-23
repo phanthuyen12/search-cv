@@ -4,10 +4,19 @@ const express = require('express');
 const cors = require('cors');
 const swaggerUi = require('swagger-ui-express');
 const swaggerSpec = require('./swagger');
-const { executeXraySearch, buildXrayQuery, SUPPORTED_PLATFORMS, DEFAULT_SEARXNG_URL, isPersonalPageUrl } = require('./xray');
+const {
+  executeXraySearch,
+  buildXrayQuery,
+  SUPPORTED_PLATFORMS,
+  DEFAULT_SEARXNG_URL,
+  DEFAULT_DDGS_URL,
+  isPersonalPageUrl,
+  getProviderStatus
+} = require('./xray');
 
 // Pages scanned per request before stopping; the UI's "Tìm thêm" button continues from next_cursor.
-const DEFAULT_MAX_PAGES = parseInt(process.env.SEARCH_MAX_PAGES || '6', 10);
+// 3 pages per call keeps one search from firing dozens of engine queries; "Tìm thêm" continues
+const DEFAULT_MAX_PAGES = parseInt(process.env.SEARCH_MAX_PAGES || '3', 10);
 
 /**
  * Search strategies in order. The chosen time window is kept for every variant so recent results
@@ -45,19 +54,36 @@ const verifyEnabled = (req) => req.query.verify !== 'false' && process.env.VERIF
 /** How many candidates to queue for verification: some fail, so take a few more than needed. */
 const pendingCap = (needed, verify) => (verify ? needed * 2 + 4 : needed);
 
-const LINK_STATUS_LABELS = {
+/** Why a result was left out: key -> label shown in the log (and `filter_reasons` in responses). */
+const REJECT_LABELS = {
+  wrong_source: 'sai nguồn',
+  not_cv: 'file không phải CV',
+  organization: 'trang công ty/tổ chức',
+  not_person: 'không phải ứng viên (bài viết/quảng cáo/tài liệu)',
+  no_keyword: 'không khớp từ khoá',
+  hr: 'bài HR tuyển dụng',
+  hired: 'đã có việc',
+  level: 'sai cấp bậc',
+  no_contact: 'thiếu Email/SĐT',
+  no_pdf: 'không có file PDF',
+  low_score: 'dưới điểm tối thiểu',
+  // link verification verdicts (verifier.js DROP_STATUSES)
   dead: 'link chết',
   restricted: 'Drive khoá quyền',
   mismatch: 'sai nội dung'
 };
 
-function summarizeDropped(dropped) {
-  const counts = {};
-  for (const c of dropped) {
-    const k = LINK_STATUS_LABELS[c.link_check?.status] || c.link_check?.status;
-    counts[k] = (counts[k] || 0) + 1;
-  }
-  return Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ');
+function countReason(reasons, key, n = 1) {
+  reasons[key] = (reasons[key] || 0) + n;
+}
+
+/** "thiếu Email/SĐT 10, file không phải CV 4" — largest first. */
+function formatReasons(reasons) {
+  return Object.entries(reasons)
+    .filter(([, n]) => n > 0)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, n]) => `${REJECT_LABELS[k] || k} ${n}`)
+    .join(', ');
 }
 const store = require('./store');
 const keyStore = require('./keyStore');
@@ -188,16 +214,39 @@ function matchesPlatformUrl(platform, url) {
 
 // Company / organisation names in a GitHub or portfolio title
 const ORG_TITLE_RX =
-  /\b(co\.?,? ?ltd|company|corp(oration)?|jsc|inc\.?|engineering|technologies|technology|solutions|software|university|đại học|college|school|academy|official|community|foundation|group)\b|^github · /i;
+  /\b(co\.?,? ?ltd|company|corp(oration)?|jsc|inc\.?|engineering|technologies|technology|solutions|software|university|đại học|college|school|academy|official|community|foundation|group|agency|studio|consulting|services)\b|^github · /i;
 
-/** Platform URL rules plus content rules that need the analyzed candidate. */
-function isValidSource(c) {
-  if (!matchesPlatformUrl(c.platform, c.url)) return false;
-  if ((c.platform === 'pdf' || c.platform === 'gdrive') && c.is_cv_document === false) return false;
-  if ((c.platform === 'github' || c.platform === 'portfolio') && !c.candidate_name && ORG_TITLE_RX.test(c.title || '')) {
-    return false;
+/** Platform URL rules plus content rules that need the analyzed candidate. Returns a REJECT_LABELS key or null. */
+function sourceRejectReason(c) {
+  if (!matchesPlatformUrl(c.platform, c.url)) return 'wrong_source';
+  if ((c.platform === 'pdf' || c.platform === 'gdrive') && c.is_cv_document === false) return 'not_cv';
+  if (
+    (c.platform === 'github' || c.platform === 'portfolio' || c.platform === 'linkedin_profile') &&
+    !c.candidate_name &&
+    ORG_TITLE_RX.test(c.title || '')
+  ) {
+    return 'organization';
   }
-  return true;
+  if (c.is_non_candidate) return 'not_person';
+  return null;
+}
+
+/**
+ * First filter an analyzed candidate fails, or null to keep it. 'duplicate' (only_new) is reported
+ * separately as skipped_duplicates; every other key counts as filtered_out.
+ */
+function rejectReason(c, f) {
+  const source = sourceRejectReason(c);
+  if (source) return source;
+  if (c.keyword_matched === false || (c.score_breakdown?.relevance || 0) === 0) return 'no_keyword';
+  if (f.hideHR && c.is_likely_hr) return 'hr';
+  if (f.hideHired && c.is_likely_hired) return 'hired';
+  if (f.level && f.level !== 'any' && f.level !== 'all' && c.seniority !== f.level) return 'level';
+  if (f.hasContactOnly && !c.has_contact) return 'no_contact';
+  if (f.hasPdfOnly && !c.has_pdf) return 'no_pdf';
+  if (f.onlyNew && !c.is_new) return 'duplicate';
+  if (c.active_score < f.minScore) return 'low_score';
+  return null;
 }
 
 function buildFacets(candidates) {
@@ -225,7 +274,10 @@ app.get('/api/health', (_req, res) => {
     version: '2.0.0',
     engine: 'xray-v2-searxng',
     searxng_url: process.env.SEARXNG_URL || DEFAULT_SEARXNG_URL,
+    ddgs_url: process.env.DDGS_ENABLED === 'false' ? null : process.env.DDGS_URL || DEFAULT_DDGS_URL,
     supported_platforms: SUPPORTED_PLATFORMS,
+    // providers paused after CAPTCHA / 429 (circuit breaker), with the time they come back
+    providers: getProviderStatus(),
     client_keys_count: keyStore.listClientKeys().length,
     cache: cache.stats()
   });
@@ -291,6 +343,7 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
     const nocache = req.query.nocache === 'true';
     const verifyLinks = verifyEnabled(req);
     const verifyCtx = { keyword, skills };
+    const filters = { hideHR, hideHired, level, hasContactOnly, hasPdfOnly, onlyNew, minScore };
     let deadLinks = 0;
 
     // When has_pdf=true, prioritize PDF & Google Drive CV sources if user selected all platforms
@@ -304,6 +357,7 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
     let queriesUsed = {};
     let skippedDuplicates = 0;
     let filteredOut = 0;
+    const filterReasons = {};
     let cachedRounds = 0;
     let roundsRun = 0;
     let autoRelaxedFreshness = false;
@@ -371,40 +425,14 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
           const c = analyzeCandidate(item, { keyword, skills, level, location });
           c.is_new = !store.isDuplicate(c, seenIndex);
 
-          if (!isValidSource(c)) {
-            filteredOut++;
-            continue;
-          }
-          if ((c.score_breakdown?.relevance || 0) === 0) {
-            filteredOut++;
-            continue;
-          }
-          if (hideHR && c.is_likely_hr) {
-            filteredOut++;
-            continue;
-          }
-          if (hideHired && c.is_likely_hired) {
-            filteredOut++;
-            continue;
-          }
-          if (level && level !== 'any' && level !== 'all' && c.seniority !== level) {
-            filteredOut++;
-            continue;
-          }
-          if (hasContactOnly && !c.has_contact) {
-            filteredOut++;
-            continue;
-          }
-          if (hasPdfOnly && !c.has_pdf) {
-            filteredOut++;
-            continue;
-          }
-          if (onlyNew && !c.is_new) {
+          const reason = rejectReason(c, filters);
+          if (reason === 'duplicate') {
             skippedDuplicates++;
             continue;
           }
-          if (c.active_score < minScore) {
+          if (reason) {
             filteredOut++;
+            countReason(filterReasons, reason);
             continue;
           }
 
@@ -415,6 +443,7 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
           ? await verifyCandidates(pending, verifyCtx, needed)
           : { kept: pending.slice(0, needed), dropped: [] };
         filteredOut += dropped.length;
+        for (const d of dropped) countReason(filterReasons, d.link_check?.status || 'dead');
         deadLinks += dropped.length;
         collected.push(...kept);
         addedThisRound += kept.length;
@@ -469,6 +498,7 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
       only_new: onlyNew,
       skipped_duplicates: skippedDuplicates,
       filtered_out: filteredOut,
+      filter_reasons: filterReasons,
       dead_links: deadLinks,
       links_verified: verifyLinks,
       total: finalResults.length,
@@ -529,6 +559,7 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
     const nocache = req.query.nocache === 'true';
     const verifyLinks = verifyEnabled(req);
     const verifyCtx = { keyword, skills };
+    const filters = { hideHR, hideHired, level, hasContactOnly, hasPdfOnly, onlyNew, minScore };
     let deadLinks = 0;
 
     const effectivePlatforms = hasPdfOnly && platforms.length > 2 ? ['pdf', 'gdrive'] : platforms;
@@ -538,6 +569,7 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
     const collected = [];
     let skippedDuplicates = 0;
     let filteredOut = 0;
+    const filterReasons = {};
     let roundsRun = 0;
 
     const strategies = buildStrategies({ keyword, location, freshness, platforms: effectivePlatforms });
@@ -592,6 +624,7 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
         const needed = targetLimit - collected.length;
         let roundFiltered = 0;
         let roundDupes = 0;
+        const roundReasons = {};
         const validRaw = raw.items.filter((i) => !i.error && i.url);
 
         for (const item of validRaw) {
@@ -603,29 +636,17 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
           const c = analyzeCandidate(item, { keyword, skills, level, location });
           c.is_new = !store.isDuplicate(c, seenIndex);
 
-          if (!isValidSource(c) || (c.score_breakdown?.relevance || 0) === 0) {
-            filteredOut++;
-            roundFiltered++;
-            continue;
-          }
-          if ((hideHR && c.is_likely_hr) || (hideHired && c.is_likely_hired)) {
-            filteredOut++;
-            roundFiltered++;
-            continue;
-          }
-          if (level && level !== 'any' && level !== 'all' && c.seniority !== level) {
-            filteredOut++;
-            roundFiltered++;
-            continue;
-          }
-          if ((hasContactOnly && !c.has_contact) || (hasPdfOnly && !c.has_pdf) || c.active_score < minScore) {
-            filteredOut++;
-            roundFiltered++;
-            continue;
-          }
-          if (onlyNew && !c.is_new) {
+          const reason = rejectReason(c, filters);
+          if (reason === 'duplicate') {
             skippedDuplicates++;
             roundDupes++;
+            continue;
+          }
+          if (reason) {
+            filteredOut++;
+            roundFiltered++;
+            countReason(roundReasons, reason);
+            countReason(filterReasons, reason);
             continue;
           }
 
@@ -641,6 +662,10 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
         if (aborted) break;
         filteredOut += dropped.length;
         roundFiltered += dropped.length;
+        for (const d of dropped) {
+          countReason(roundReasons, d.link_check?.status || 'dead');
+          countReason(filterReasons, d.link_check?.status || 'dead');
+        }
         deadLinks += dropped.length;
         collected.push(...batchAdded);
 
@@ -654,6 +679,7 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
           requested_limit: targetLimit,
           rounds_run: roundsRun,
           filtered_out: filteredOut,
+          filter_reasons: filterReasons,
           skipped_duplicates: skippedDuplicates,
           took_ms: Date.now() - startedAt,
           cached: raw.cached,
@@ -661,7 +687,7 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
         });
 
         sendEvent('log', {
-          message: `Vòng ${roundsRun} xong: +${batchAdded.length} CV (Tổng ${collected.length}/${targetLimit}) · Lọc rác: ${roundFiltered}${dropped.length ? ` (link: ${summarizeDropped(dropped)})` : ''} · Trùng: ${roundDupes}${raw.too_old ? ` · Quá cũ: ${raw.too_old}` : ''}${raw.cached ? ' · Cache' : ''}${raw.providers?.apify ? ` · Apify: ${raw.providers.apify} truy vấn (key còn dùng được ${raw.apify_keys.available}/${raw.apify_keys.total})` : ''}${raw.providers?.brave ? ` · Brave: ${raw.providers.brave} truy vấn (${raw.brave_usage.used}/${raw.brave_usage.limit} tháng này)` : ''}`
+          message: `Vòng ${roundsRun} xong: +${batchAdded.length} CV (Tổng ${collected.length}/${targetLimit}) · Lọc rác: ${roundFiltered}${roundFiltered ? ` (${formatReasons(roundReasons)})` : ''} · Trùng: ${roundDupes}${raw.too_old ? ` · Quá cũ: ${raw.too_old}` : ''}${raw.cached ? ' · Cache' : ''}${raw.providers?.ddgs ? ` · DDGS: ${raw.providers.ddgs} truy vấn` : ''}${raw.providers?.apify ? ` · Apify: ${raw.providers.apify} truy vấn (key còn dùng được ${raw.apify_keys.available}/${raw.apify_keys.total})` : ''}${raw.providers?.brave ? ` · Brave: ${raw.providers.brave} truy vấn (${raw.brave_usage.used}/${raw.brave_usage.limit} tháng này)` : ''}`
         });
         const roundWarnings = [...(raw.warnings || []), ...raw.items.filter((i) => i.error).map((i) => i.error)];
         if (roundWarnings.length) {
@@ -689,6 +715,9 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
     }
 
     if (!aborted) {
+      if (filteredOut > 0) {
+        sendEvent('log', { message: `Tổng đã lọc ${filteredOut}: ${formatReasons(filterReasons)}` });
+      }
       if (sortBy === 'relevance') {
         collected.sort((a, b) => (b.score_breakdown?.relevance || 0) - (a.score_breakdown?.relevance || 0) || b.active_score - a.active_score);
       } else if (sortBy === 'freshness') {
@@ -709,6 +738,7 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
         next_cursor: nextCursor,
         has_more: Boolean(nextCursor),
         filtered_out: filteredOut,
+        filter_reasons: filterReasons,
         dead_links: deadLinks,
         links_verified: verifyLinks,
         skipped_duplicates: skippedDuplicates,
@@ -830,9 +860,10 @@ app.post('/api/cv/ingest', requireClientApiKey, (req, res) => {
   try {
     const body = req.body;
     const items = Array.isArray(body) ? body : Array.isArray(body.items) ? body.items : [body];
-    const valid = items.filter((i) => i && (i.url || i.source_url));
+    // Only http(s) links: a stored "javascript:" / "data:" URL would run in the Hub when clicked
+    const valid = items.filter((i) => i && /^https?:\/\//i.test(String(i.url || i.source_url || '').trim()));
     if (valid.length === 0) {
-      return res.status(400).json({ ok: false, error: 'Payload cần có ít nhất 1 item chứa url hoặc source_url' });
+      return res.status(400).json({ ok: false, error: 'Payload cần có ít nhất 1 item chứa url hoặc source_url dạng http(s)://' });
     }
     const analyzed = valid.map((item) => analyzeCandidate(item));
     const stats = store.upsertMany(analyzed);

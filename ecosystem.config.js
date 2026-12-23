@@ -17,6 +17,22 @@ module.exports = {
       out_file: './logs/out.log',
       error_file: './logs/error.log',
       time: true
+    },
+    {
+      // DDGS sidecar without Docker. One-time setup:
+      //   python3 -m venv ddgs-service/.venv && ddgs-service/.venv/bin/pip install -r ddgs-service/requirements.txt
+      name: 'cv-search-ddgs',
+      script: 'ddgs-service/app.py',
+      interpreter: './ddgs-service/.venv/bin/python',
+      cwd: __dirname,
+      instances: 1,
+      exec_mode: 'fork',
+      autorestart: true,
+      max_memory_restart: '300M',
+      env: { DDGS_HOST: '127.0.0.1', DDGS_PORT: 8899 },
+      out_file: './logs/ddgs-out.log',
+      error_file: './logs/ddgs-error.log',
+      time: true
     }
   ]
 };

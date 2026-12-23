@@ -11,6 +11,33 @@ let activeDetailItem = null;
 let activeSearchAbort = null;
 let nextSearchCursor = null; // where "Tìm thêm" continues (strategy:page), null when nothing is left
 let lastSearchParams = null; // params of the search "Tìm thêm" continues
+let lastFilterReasons = null; // { reason: count } from the last finished search, for the empty-result hint
+
+// Server filter reasons (server.js REJECT_LABELS) -> label and what to change in the form
+const FILTER_HINTS = {
+  no_contact: ['thiếu Email/SĐT', 'Bỏ chọn <b>Có Email/SĐT</b> (đoạn mô tả kết quả hiếm khi có sẵn liên hệ)'],
+  no_pdf: ['không có file PDF', 'Bỏ chọn <b>Có file PDF</b>'],
+  not_cv: ['file không phải CV', 'Bỏ chọn <b>Có file PDF</b> để tìm cả LinkedIn / Facebook / GitHub'],
+  level: ['sai cấp bậc', 'Chọn <b>Tất cả cấp bậc</b>'],
+  low_score: ['dưới điểm tối thiểu', 'Giảm điểm tối thiểu'],
+  no_keyword: ['không khớp từ khoá', 'Thử từ khoá ngắn / phổ biến hơn'],
+  hr: ['bài HR tuyển dụng', 'Chuyển sang chế độ <b>Mở rộng</b>'],
+  hired: ['đã có việc', ''],
+  wrong_source: ['sai nguồn', 'Chọn thêm nguồn khác'],
+  organization: ['trang công ty/tổ chức', ''],
+  not_person: ['không phải ứng viên (bài viết/quảng cáo/tài liệu)', 'Thêm từ khoá kỹ năng hoặc chức danh cụ thể hơn'],
+  dead: ['link chết', ''],
+  restricted: ['Drive khoá quyền', ''],
+  mismatch: ['sai nội dung', '']
+};
+
+function emptySearchMessage() {
+  const entries = Object.entries(lastFilterReasons || {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+  if (!entries.length) return 'Không có ứng viên phù hợp. Thử bỏ chọn <b>Chỉ người mới</b> hoặc đổi bộ lọc.';
+  const list = entries.map(([k, n]) => `${esc((FILTER_HINTS[k] || [k])[0])}: ${n}`).join(' · ');
+  const tip = (FILTER_HINTS[entries[0][0]] || [])[1];
+  return `Không có ứng viên phù hợp. Đã loại — ${list}.${tip ? `<br>Gợi ý: ${tip}.` : ''}`;
+}
 
 const PLATFORM_LABELS = {
   linkedin: 'LinkedIn Post',
@@ -29,6 +56,12 @@ function esc(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+/** Only http(s) links may become an href: stored "javascript:" / "data:" URLs would run on click. */
+function safeUrl(url) {
+  const u = String(url || '').trim();
+  return /^https?:\/\//i.test(u) ? u : '#';
 }
 
 function toast(message) {
@@ -147,7 +180,7 @@ function collectSearchParams() {
     mode: document.getElementById('s-mode').value,
     sort: document.getElementById('s-sort').value,
     limit: document.getElementById('s-limit')?.value || '20',
-    max_pages: document.getElementById('s-pages')?.value || '6',
+    max_pages: document.getElementById('s-pages')?.value || '3',
     only_new: document.getElementById('s-onlynew').checked,
     has_contact: document.getElementById('s-contact').checked,
     has_pdf: document.getElementById('s-haspdf').checked,
@@ -190,7 +223,7 @@ function renderSearchTable() {
   if (rows.length === 0) {
     tbody.innerHTML = `
       <tr><td colspan="5" class="empty">
-        Không có ứng viên phù hợp. Thử bỏ chọn <b>Chỉ người mới</b> hoặc đổi bộ lọc.
+        ${emptySearchMessage()}
       </td></tr>`;
     return;
   }
@@ -206,7 +239,7 @@ function renderSearchTable() {
       </td>
       <td>
         ${r.candidate_name ? `<div class="cand-name">${esc(r.candidate_name)}</div>` : ''}
-        <a class="cand-link" href="${esc(r.url)}" target="_blank">${esc(r.title)}</a>
+        <a class="cand-link" href="${esc(safeUrl(r.url))}" target="_blank">${esc(r.title)}</a>
         ${renderLinkCheck(r.link_check)}
         <div class="snippet">${esc(r.snippet)}</div>
         ${renderSkillTags(r.skills)}
@@ -215,7 +248,7 @@ function renderSearchTable() {
       <td>
         <div class="row-gap" style="gap:6px;">
           <button class="btn btn-ghost" onclick="openDetail('search', ${originalIdx})">Chi tiết</button>
-          <a class="btn btn-ghost" href="${esc(r.url)}" target="_blank" title="Mở link gốc">↗</a>
+          <a class="btn btn-ghost" href="${esc(safeUrl(r.url))}" target="_blank" title="Mở link gốc">↗</a>
         </div>
       </td>
     </tr>
@@ -301,7 +334,7 @@ function updateLoadMore() {
   wrap.style.display = nextSearchCursor && !activeSearchAbort ? 'block' : 'none';
   if (nextSearchCursor) {
     const [, page] = nextSearchCursor.split(':');
-    hint.textContent = `Tiếp tục quét từ trang ${page} (${lastSearchParams?.get('max_pages') || 6} trang mỗi lần)`;
+    hint.textContent = `Tiếp tục quét từ trang ${page} (${lastSearchParams?.get('max_pages') || 3} trang mỗi lần)`;
   }
 }
 
@@ -338,6 +371,7 @@ async function runSearch(append = false) {
   if (!append) {
     lastSearchResults = [];
     activePlatformFilter = 'all';
+    lastFilterReasons = null;
   }
   logBody.innerHTML = '';
   logBody.style.display = 'block';
@@ -414,6 +448,7 @@ async function runSearch(append = false) {
           }
           updateSearchStats({ ...payload, total: lastSearchResults.length }, true);
         } else if (evName === 'done') {
+          lastFilterReasons = payload.filter_reasons || null;
           if (Array.isArray(payload.results)) {
             // Final, sorted list of this run; earlier runs ("Tìm thêm") stay above it
             const kept = lastSearchResults.slice(0, startCount);
@@ -485,7 +520,7 @@ async function loadClientKeys() {
   try {
     const data = await api('/api/admin/client-keys');
     if (data.keys.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="6" class="empty">Chưa có Client API Key nào (API đang mở tự do).</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" class="empty">Chưa có Client API Key nào — bên thứ 3 chưa gọi được API (chỉ Hub đã đăng nhập mới dùng được).</td></tr>';
       return;
     }
     tbody.innerHTML = data.keys
@@ -568,7 +603,7 @@ async function loadSaved() {
         </td>
         <td>
           ${r.candidate_name ? `<div class="cand-name">${esc(r.candidate_name)}</div>` : ''}
-          <a class="cand-link" href="${esc(r.url)}" target="_blank">${esc(r.title)}</a>
+          <a class="cand-link" href="${esc(safeUrl(r.url))}" target="_blank">${esc(r.title)}</a>
           ${renderSkillTags(r.skills)}
         </td>
         <td>${renderContactsCell(r.contacts)}</td>
@@ -681,7 +716,7 @@ function renderDetailContent(item, deepData = null) {
 
     <div class="detail-card">
       <div class="detail-label">URL nguồn</div>
-      <a class="cand-link mono" href="${esc(item.url)}" target="_blank" style="word-break:break-all;font-size:12px;">${esc(item.url)}</a>
+      <a class="cand-link mono" href="${esc(safeUrl(item.url))}" target="_blank" style="word-break:break-all;font-size:12px;">${esc(item.url)}</a>
       ${item.link_check ? `<div class="sub-meta" style="margin-top:6px;">${renderLinkCheck(item.link_check)} ${esc(item.link_check.note || '')}</div>` : ''}
     </div>
 
@@ -717,7 +752,7 @@ window.openDetail = (source, idx) => {
   activeDetailItem = item;
   document.getElementById('dm-title').textContent = item.candidate_name || item.title || 'Chi tiết ứng viên';
   document.getElementById('dm-sub').textContent = item.title || '';
-  document.getElementById('dm-open-link').href = item.url || '#';
+  document.getElementById('dm-open-link').href = safeUrl(item.url);
   document.getElementById('dm-body').innerHTML = renderDetailContent(item, null);
   document.getElementById('detail-drawer').classList.add('open');
 };

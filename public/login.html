@@ -39,8 +39,8 @@
 
     function safeNext() {
       const next = new URLSearchParams(location.search).get('next') || '/';
-      // only same-site relative paths, never "//evil.com" or absolute URLs
-      return next.startsWith('/') && !next.startsWith('//') ? next : '/';
+      // only same-site relative paths, never "//evil.com", "/\evil.com" (browsers read \ as /) or absolute URLs
+      return next.startsWith('/') && !/^\/[\/\\]/.test(next) ? next : '/';
     }
 
     fetch('/api/auth/me').then((r) => r.json()).then((d) => { if (d.logged_in) location.replace(safeNext()); }).catch(() => {});
