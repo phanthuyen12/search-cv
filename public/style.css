@@ -709,7 +709,7 @@ html, body {
 
 .drawer-panel {
   width: 100%;
-  max-width: 600px;
+  max-width: 760px;
   height: 100%;
   background: var(--surface);
   border-left: 1px solid var(--border);

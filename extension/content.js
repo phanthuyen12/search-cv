@@ -193,12 +193,38 @@ function extractGoogleResults() {
   return { captcha: false, items, filteredJunk, nextUrl };
 }
 
+function submitSearchBox(query) {
+  const box = document.querySelector('textarea[name="q"], input[name="q"]');
+  if (!box) return false;
+  if (query) {
+    box.focus();
+    box.value = query;
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  const form = box.closest('form');
+  if (form) {
+    if (typeof form.requestSubmit === 'function') form.requestSubmit();
+    else form.submit();
+    return true;
+  }
+  box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+  return true;
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'EXTRACT_PAGE') {
     try {
       sendResponse(extractGoogleResults());
     } catch (err) {
       sendResponse({ error: err.message, items: [], filteredJunk: 0, nextUrl: null });
+    }
+    return true;
+  }
+  if (msg?.type === 'SUBMIT_SEARCH_BOX') {
+    try {
+      sendResponse({ ok: submitSearchBox(msg.query) });
+    } catch (err) {
+      sendResponse({ ok: false, error: err.message });
     }
     return true;
   }

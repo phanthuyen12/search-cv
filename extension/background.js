@@ -225,12 +225,17 @@ async function runScanLoop() {
     let extracted;
     try {
       extracted = await extractFromTab(st.tabId);
-      // If page 1 returns 0 items (no CAPTCHA), reload once — Google sometimes populates results on 2nd load
+      // If page 1 returns 0 items (no CAPTCHA), submit Google's own search form once
+      // (mimics pressing Enter in the Google search box, which triggers Google's gws-wiz params)
       if (!extracted?.captcha && pageNum === 1 && (extracted?.items || []).length === 0) {
-        await addLog('Trang 1 chưa hiện kết quả, tự động tải lại 1 lần...');
-        await chrome.tabs.reload(st.tabId);
+        await addLog('Trang 1 chưa hiện kết quả, tự động bấm Enter lại trong ô tìm kiếm Google...');
+        try {
+          await chrome.tabs.sendMessage(st.tabId, { type: 'SUBMIT_SEARCH_BOX', query: st.query });
+        } catch (_) {
+          await chrome.tabs.reload(st.tabId);
+        }
         await waitForTabLoad(st.tabId);
-        await sleep(1400);
+        await sleep(1600);
         extracted = await extractFromTab(st.tabId);
       }
     } catch (err) {

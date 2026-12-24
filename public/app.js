@@ -727,6 +727,18 @@ function renderDetailContent(item, deepData = null) {
     </div>
 
     ${
+      item.platform === 'pdf' || /\.pdf(\?|$)/i.test(String(item.url || ''))
+        ? `<div class="detail-card">
+            <div class="row-gap" style="justify-content:space-between;margin-bottom:8px;">
+              <div class="detail-label" style="margin:0;">Xem trước File CV PDF</div>
+              <a class="btn btn-ghost" href="${esc(safeUrl(item.url))}" target="_blank" style="padding:3px 8px;font-size:11.5px;">Mở toàn màn hình ↗</a>
+            </div>
+            <iframe src="${esc(safeUrl(item.url))}" style="width:100%;height:520px;border:1px solid var(--border);border-radius:6px;background:#fff;" loading="lazy"></iframe>
+          </div>`
+        : ''
+    }
+
+    ${
       deepData
         ? `<div class="detail-card">
             <div class="detail-label">Nội dung đọc sâu từ trang gốc (${deepData.took_ms}ms)</div>
@@ -747,7 +759,7 @@ function closeDrawer() {
 }
 
 window.openDetail = (source, idx) => {
-  const list = source === 'saved' ? lastSavedResults : lastSearchResults;
+  const list = source === 'saved' ? lastSavedResults : source === 'job' ? lastJobResults : lastSearchResults;
   const item = list[idx];
   if (!item) return;
   activeDetailItem = item;
@@ -788,6 +800,7 @@ loadHealth();
 // ==================== CHROME WORKER JOBS TAB ====================
 let jobsPollTimer = null;
 let viewingJobId = null;
+let lastJobResults = [];
 
 async function loadJobs() {
   const tbody = document.getElementById('jobs-tbody');
@@ -836,21 +849,29 @@ window.viewJobDetail = async (id, silent = false) => {
     document.getElementById('jd-title').textContent = `Job #${j.id.slice(0, 8)} · ${j.status} · ${j.totalFound}/${j.targetLimit} CV`;
     document.getElementById('jd-logs').textContent = (j.logs || []).join('\n');
     const tb = document.getElementById('jd-results-tbody');
-    if (!j.results || j.results.length === 0) {
-      tb.innerHTML = '<tr><td colspan="4" class="empty">Chưa có CV nào được trả về cho job này.</td></tr>';
+    lastJobResults = j.results || [];
+    if (lastJobResults.length === 0) {
+      tb.innerHTML = '<tr><td colspan="5" class="empty">Chưa có CV nào được trả về cho job này.</td></tr>';
     } else {
-      tb.innerHTML = j.results
+      tb.innerHTML = lastJobResults
         .map(
-          (c) => `
+          (c, idx) => `
         <tr>
           <td><span class="plat-pill">${esc(c.platform || 'pdf')}</span></td>
           <td>
             ${c.candidate_name ? `<div class="cand-name">${esc(c.candidate_name)}</div>` : ''}
             <a class="cand-link" href="${safeUrl(c.url)}" target="_blank">${esc(c.title || c.url)}</a>
             <div class="snippet">${esc(c.snippet)}</div>
+            ${renderSkillTags(c.skills)}
           </td>
           <td>${renderContactsCell(c.contacts)}</td>
           <td class="sub-meta">${esc(c.posted_at || '—')}</td>
+          <td>
+            <div class="row-gap" style="gap:6px;">
+              <button class="btn btn-ghost" onclick="openDetail('job', ${idx})">Chi tiết</button>
+              <a class="btn btn-ghost" href="${safeUrl(c.url)}" target="_blank" title="Mở link gốc">↗</a>
+            </div>
+          </td>
         </tr>
       `
         )
