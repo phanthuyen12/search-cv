@@ -14,6 +14,8 @@ data/*.tmp
 
 # --- Candidate data (personal information of candidates) ---
 data/candidates.json
+data/jobs.json
+data/chrome-profile/
 
 # --- Dependencies & OS files ---
 node_modules/

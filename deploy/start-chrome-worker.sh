@@ -4,13 +4,21 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 EXT_DIR="$SCRIPT_DIR/extension"
 PROFILE_DIR="$SCRIPT_DIR/data/chrome-profile"
+API_PORT="${API_PORT:-9191}"
 mkdir -p "$PROFILE_DIR"
 
 CHROME_BIN="$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)"
 if [ -z "$CHROME_BIN" ]; then
-  echo "Khong tim thay google-chrome / chromium. Hay chay deploy/ubuntu-setup.sh truoc."
+  echo "Khong tim thay google-chrome / chromium. Hay cai Chrome truoc."
   exit 1
 fi
+
+for cmd in Xvfb x11vnc websockify fluxbox; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Thieu goi $cmd. Hay chay: sudo apt-get update -y && sudo apt-get install -y xvfb x11vnc novnc websockify fluxbox"
+    exit 1
+  fi
+done
 
 export DISPLAY=:99
 
@@ -38,10 +46,10 @@ echo "Khoi chay Chrome Worker voi Extension tai: $EXT_DIR"
   --disable-dev-shm-usage \
   --window-size=1440,900 \
   --load-extension="$EXT_DIR" \
-  "http://localhost:3099" >/tmp/chrome-worker.log 2>&1 &
+  "http://localhost:${API_PORT}" >/tmp/chrome-worker.log 2>&1 &
 
 echo ""
 echo "Chrome Worker + noVNC da chay!"
 echo "- Mo trinh duyet vao noVNC: http://<SERVER_IP>:6080/vnc.html"
-echo "- Bam vao icon Extension 'CV Finder Admin' -> Cai dat ket noi -> Bat 'Che do Server Worker' -> Luu cai dat."
-echo "- Sau do goi Public API POST http://<SERVER_IP>:3099/api/jobs de tu dong quet Google X-Ray!"
+echo "- Bam vao icon Extension 'CV Finder Admin' -> Cai dat ket noi -> Dien http://localhost:${API_PORT} + x-api-key -> Bat 'Che do Server Worker' -> Luu cai dat."
+echo "- Sau do goi Public API POST http://<SERVER_IP>:${API_PORT}/api/jobs de tu dong quet Google X-Ray!"
