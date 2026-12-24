@@ -13,7 +13,7 @@
 
 ## 2. Phạm vi
 
-11 module backend + Web Hub UI (xem `qa/test-plan.md`). 59 yêu cầu, 138 test case: 128 tự động (123 Node + 5 Python; 127 chạy + 1 skip có chủ đích) và 9 case thủ công/chưa chạy (7 UI, 1 tích hợp SearXNG thật, 1 hiệu năng).
+11 module backend + Web Hub UI (xem `qa/test-plan.md`). 63 yêu cầu, 157 test case: 146 tự động (141 Node + 5 Python; 145 chạy + 1 skip có chủ đích) và 9 case thủ công/chưa chạy (7 UI, 1 tích hợp SearXNG thật, 1 hiệu năng).
 
 ## 3. Baseline (trước khi vá)
 
@@ -44,7 +44,7 @@ Lệnh: `npm test` → **exit 0**
 
 | tests | suites | pass | fail | cancelled | skipped | todo | thời gian |
 |---|---|---|---|---|---|---|---|
-| 123 | 23 | **122** | **0** | 0 | 1 | 0 | ~6.6 s |
+| 141 | 26 | **140** | **0** | 0 | 1 | 0 | ~9 s |
 
 Service Python: `npm run test:ddgs` → 5 test, **OK** (0.5 s).
 
@@ -56,17 +56,21 @@ Vòng 4 (provider DDGS): thêm `ddgs-service/` (service Python dùng `ddgs` 9.16
 
 Vòng 5 (chống bị chặn): `src/xray.js` thêm bộ giảm tốc (tối đa 2 truy vấn cùng lúc, nghỉ ngẫu nhiên 1–3 s) cho SearXNG và DDGS, ngắt mạch theo nguồn (CAPTCHA/429/403 → tạm ngưng 15 phút, gấp đôi tới 60 phút; timeout 2 lần liền), nhận diện SearXNG "200 nhưng mọi engine từ chối"; cache mặc định 15 phút → 12 giờ; `SEARCH_MAX_PAGES` mặc định 6 → 3 (cả ô nhập trên Hub và Swagger); `/api/health` có `providers`. Test mới: `test/api/anti-block.api.test.js` (TC-BLOCK-001..005). Đây là tính năng mới nên không có lần chạy "trước sửa".
 
+Vòng 6 (provider Serper.dev): `callSerper` trong `src/xray.js` (POST `https://google.serper.dev/search`, header `X-API-KEY` từ `SERPER_API_KEY`, `gl`/`hl`/`num`/`page`, `after:` theo freshness, hạn mức `SERPER_MONTHLY_LIMIT` đếm trong `data/serper_usage.json`); chuỗi auto: SearXNG → DDGS → Serper → Apify/Brave. Test mới: `test/api/serper-provider.api.test.js` (TC-SERPER-001..006) với Serper giả lập. Chưa gọi Serper thật (TC-INT-003 NOT_RUN).
+
+Vòng 7 (BUG-012, PDF qua Serper ra 0): xử lý link `google.com/goto`, chống trùng giữ token, khớp từ khoá theo chữ đặc trưng, PDF đứng tên là CV. Test mới/cập nhật: TC-SERPER-007..009, TC-JUNK-011, TC-JUNK-009 (đổi kỳ vọng theo luật mới). Kiểm với Serper thật: 10/10 kết quả được giữ (trước: 0/10). Thêm xoay vòng nhiều key Serper (`SERPER_API_KEY=k1,k2,…`, key hết credit/sai tạm khoá `SERPER_KEY_COOLDOWN_HOURS`, lưu `data/serper_keys_state.json`): TC-SERPER-010..011.
+
 Test skip: `TC-DETAIL-006` (chặn SSRF) — `NEEDS_CLARIFICATION`, xem BUG-006.
 
-### Số case theo trạng thái (trên 138 case thiết kế)
+### Số case theo trạng thái (trên 151 case thiết kế)
 
 | Trạng thái | Số case |
 |---|---|
-| PASS | 127 |
+| PASS | 139 |
 | FAIL | 0 |
 | BLOCKED | 1 (TC-INT-002) |
 | SKIPPED | 0 |
-| NOT_RUN | 8 (TC-UI-001..007, TC-INT-001) |
+| NOT_RUN | 9 (TC-UI-001..007, TC-INT-001, TC-INT-003) |
 | NEEDS_CLARIFICATION | 2 (TC-DETAIL-006, TC-PERF-001) |
 
 ### Theo module
@@ -92,8 +96,8 @@ Test skip: `TC-DETAIL-006` (chặn SSRF) — `NEEDS_CLARIFICATION`, xem BUG-006.
 
 **Độ phủ yêu cầu** (chi tiết: `qa/coverage-matrix.md`)
 
-- 58 yêu cầu testable (1 yêu cầu hiệu năng chưa có SLA).
-- Có ít nhất 1 case: **58/58**. Có test tự động: **54/58**. Mọi test tự động PASS: **53/58**.
+- 59 yêu cầu testable (1 yêu cầu hiệu năng chưa có SLA).
+- Có ít nhất 1 case: **59/59**. Có test tự động: **55/59**. Mọi test tự động PASS: **54/59**.
 
 **Độ phủ mã nguồn** (đo bằng `--experimental-test-coverage`, chỉ với module chạy **trong process test**)
 
@@ -122,6 +126,7 @@ Giới hạn: `server.js`, `store.js`, `keyStore.js`, `verifier.js`, `requestLog
 | BUG-009 UI báo sai "API đang mở tự do" | Low | PATCHED_UNVERIFIED |
 | BUG-010 0 kết quả không rõ lý do; "fetch failed" | Medium | FIXED_VERIFIED (server) · PATCHED_UNVERIFIED (UI) |
 | BUG-011 Search giữ rác, loại oan CV ngoài IT | High | FIXED_VERIFIED |
+| BUG-012 PDF qua Serper ra 0 (link google.com/goto) | High | FIXED_VERIFIED |
 
 Chi tiết tái hiện, nguyên nhân, bản vá: `qa/bug-report.md`.
 
@@ -135,6 +140,8 @@ Chi tiết tái hiện, nguyên nhân, bản vá: `qa/bug-report.md`.
 | `src/requestLogger.js` | `getStream` bắt lỗi + listener `error` + fallback console; tách `writeEntry` bọc try/catch; sửa comment | BUG-001, BUG-002 |
 | `src/store.js` | `csvCell` chống formula injection, xử lý `\r`; sort experience dùng `??` | BUG-003, 004, 007 |
 | `src/server.js` | Ingest chỉ nhận `url`/`source_url` http(s); gom lọc vào `rejectReason()`, thêm `filter_reasons` + log lý do; lý do `not_person`, `keyword_matched`, lọc tổ chức cho `linkedin_profile` | BUG-005, BUG-010, BUG-011 |
+| `src/xray.js`, `src/server.js` (vòng 6) | Provider `serper`, hạn mức tháng, log SSE `Serper: n truy vấn`; `.gitignore` thêm `data/serper_usage.json` | Tính năng |
+| `src/server.js`, `src/store.js`, `src/xray.js`, `src/swagger.js` (vòng 8) | API GET mới `/api/cv/providers`, `/api/cv/options`, `/api/cv/saved/stats`, `/api/cv/saved/:id` (`getProvidersInfo`, `getStats`, `getById`); Swagger cập nhật theo mã (nguồn tìm kiếm, xác thực, tham số search-stream, schema kết quả/ứng viên) | Tính năng |
 | `src/xray.js` (vòng 5) | `createThrottle`, ngắt mạch theo nguồn, phát hiện SearXNG bị chặn, cache 12 giờ, `getProviderStatus` | Tính năng |
 | `src/server.js`, `src/swagger.js`, `public/index.html`, `public/app.js` (vòng 5) | `DEFAULT_MAX_PAGES` 3; `/api/health.providers`; ô "số trang" mặc định 3 | Tính năng |
 | `src/xray.js` (vòng 4) | Provider `ddgs` (`callDdgs`), `SEARCH_PROVIDER=ddgs`, chuỗi auto SearXNG → DDGS → Apify/Brave, `DDGS_ENABLED` | Tính năng |
@@ -146,7 +153,7 @@ Chi tiết tái hiện, nguyên nhân, bản vá: `qa/bug-report.md`.
 | `public/login.html` | `safeNext` chặn `/\` | BUG-008 |
 | `package.json` | Thêm script `"test"` (không thêm dependency) | — |
 
-**Mới thêm**: `test/helpers/sandbox.js`, `test/unit/core.test.js`, `test/unit/persistence.test.js`, `test/api/auth-keys.api.test.js`, `test/api/search-detail.api.test.js`, `test/api/saved-logger.api.test.js`, `test/unit/junk-filter.test.js`, `qa/*`.
+**Mới thêm**: `test/helpers/sandbox.js`, `test/unit/core.test.js`, `test/unit/persistence.test.js`, `test/api/auth-keys.api.test.js`, `test/api/search-detail.api.test.js`, `test/api/saved-logger.api.test.js`, `test/unit/junk-filter.test.js`, `test/api/serper-provider.api.test.js`, `test/api/info-endpoints.api.test.js`, `qa/*`.
 
 Chưa commit / push.
 
@@ -154,7 +161,7 @@ Chưa commit / push.
 
 - Mọi bug FIXED_VERIFIED có regression test đã FAIL ở baseline (hoặc khi gỡ bản vá) và PASS sau khi vá (mục 3–4).
 - Đã chạy probe trên mã gốc để xác nhận BUG-001 cũng làm trang Hub trả 500.
-- Toàn bộ suite chạy lại sau bản vá cuối: 122 pass / 0 fail / 1 skip; `npm run test:ddgs`: 5/5 OK.
+- Toàn bộ suite chạy lại sau bản vá cuối (vòng 8): 140 pass / 0 fail / 1 skip; `npm run test:ddgs`: 5/5 OK.
 - Image Docker `ddgs` build được, `/health` trả ok. Cấu hình SearXNG mới nạp được trong container thử (yandex, mojeek được bật).
 
 ## 9. Rủi ro còn lại

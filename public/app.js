@@ -888,6 +888,14 @@ window.stopWorkerJob = async (id) => {
   loadJobs();
 };
 
+document.querySelectorAll('#jb-presets .facet-chip').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.getElementById('jb-role').value = btn.dataset.role || '';
+    document.getElementById('jb-skill').value = btn.dataset.skill || '';
+    toast(`Đã chọn mẫu: ${btn.textContent}`);
+  });
+});
+
 document.getElementById('btn-create-job')?.addEventListener('click', async () => {
   const role = document.getElementById('jb-role').value.trim();
   if (!role) return toast('Vui lòng nhập Vị trí / Ngành nghề');

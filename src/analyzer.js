@@ -349,6 +349,7 @@ function sanitizeName(raw) {
   // Every word of a name starts with a capital letter ("The CEO in post", "khoa252000" are not names)
   if (words.some((w) => !/^\p{Lu}/u.test(w) && !NAME_LOWERCASE_PARTICLES.has(w.toLowerCase()))) return null;
   if (words[0] === 'The') return null;
+  if (words.some((w) => /\p{Ll}\p{Lu}/u.test(w))) return null; // "TopDev", "VietnamITMarketR" are not people
   if (words.length < 2) return null; // a single word ("React", "Don", "Percy") is not a usable name
   if (
     /\b(developer|dev|engineer|engineering|designer|frontend|front-end|backend|back-end|fullstack|full-stack|full|stack|software|portfolio|lead|senior|junior|manager|intern|hiring|tuyen|tuyển|job|jobs|download|tải|group|nhóm|cong ty|công ty|company|team|co\.?|ltd|jsc|corp|inc|university|đại học|dai hoc|school|lab|labs|studio|agency|official|mục lục|muc luc|handbook|report|guide|book|information|course|react|vue|angular|node|python|java)\b/i.test(n)
@@ -582,10 +583,11 @@ function looksLikeCvDocument(normTitle, normText, rawUrl, candidateName, hasCont
 
   const sections = CV_SECTION_RXS.filter((rx) => rx.test(normText)).length;
   if (candidateName) {
-    // A named file: contact details, a CV section, the searched job in the title, or an IT job title
-    // ...but with employer wording ("Requirements:") only contact details make it a CV
+    // A file titled with a person's name. The X-Ray query already demanded "CV"/"Resume" wording,
+    // and the snippet is only ~150 characters, so missing CV sections in it prove nothing.
+    // With employer wording ("Requirements:") only contact details make it a CV.
     if (jdHits >= 1) return hasContact;
-    return Boolean(hasContact || sections >= 1 || titleMatchesQuery || IT_JOB_TITLE_RX.test(normTitle));
+    return true;
   }
   // No name: needs real CV structure and no employer wording at all
   return jdHits === 0 && ((hasContact && sections >= 1) || sections >= 2);
@@ -621,6 +623,25 @@ function termRegex(term) {
 function termMatches(normText, term) {
   const rx = termRegex(term);
   return Boolean(rx && rx.test(normText));
+}
+
+// Words too common to prove a result is about the keyword ("React Developer" must not match any developer)
+const GENERIC_TERMS = new Set([
+  'developer', 'developers', 'dev', 'engineer', 'engineers', 'senior', 'junior', 'middle', 'mid', 'lead', 'intern',
+  'fresher', 'manager', 'specialist', 'staff', 'executive', 'officer', 'it', 'software', 'web', 'nhan', 'vien',
+  'chuyen', 'ky', 'su', 'lap', 'trinh'
+]);
+
+/**
+ * Does the result carry the keyword? The search engine matched the full page/file, but we only see a
+ * ~150-character snippet, so one distinctive word of any OR-alternative is enough ("Laravel" for
+ * ("PHP Developer" OR "Backend Developer") "Laravel"). Generic words count only when the keyword has nothing else.
+ */
+function keywordInText(alternatives, normText) {
+  return alternatives.some((alt) => {
+    const distinctive = alt.filter((t) => !GENERIC_TERMS.has(normalizeText(t)));
+    return (distinctive.length ? distinctive : alt).some((t) => termMatches(normText, t));
+  });
 }
 
 /**
@@ -751,7 +772,7 @@ function analyzeCandidate(item, searchContext = {}) {
       relevanceScore = Math.min(25, relevanceScore + 4);
     }
     if (kwAlternatives.length > 0) {
-      keywordMatched = kwAlternatives.some((alt) => alt.every((t) => termMatches(normWithUrl, t)));
+      keywordMatched = keywordInText(kwAlternatives, normWithUrl);
       titleMatchesQuery = kwAlternatives.some((alt) => alt.every((t) => termMatches(normTitleText, t)));
     }
   }

@@ -48,9 +48,13 @@
 | REQ-ANL-001 | src/analyzer.js:544-741 | Trích tên, liên hệ, kinh nghiệm, PDF, điểm 0–100 | Trung bình | TC-ANL-001, TC-ANL-004, TC-ANL-005 | TC-ANL-001, TC-ANL-004, TC-ANL-005 | PASS | — |
 | REQ-ANL-002 | src/analyzer.js:123-197,668 | Nhận diện bài HR, chặn điểm | Trung bình | TC-ANL-002 | TC-ANL-002 | PASS | — |
 | REQ-ANL-003 | src/analyzer.js:640-653 | Relevance theo từ khoá | Trung bình | TC-ANL-003 | TC-ANL-003 | PASS | — |
-| REQ-ANL-004 | (yêu cầu người dùng 2026-12-23) src/analyzer.js looksLikeCvDocument, looksLikeNonCandidate, keywordAlternatives; src/server.js rejectReason | Không giữ JD, tài liệu học, bài viết, quảng cáo, repo tài liệu; không loại oan CV ngoài IT; từ khoá khớp nguyên từ, đủ mọi chữ | Cao | TC-SEARCH-019, TC-SEARCH-020, TC-JUNK-001, TC-JUNK-002, TC-JUNK-003, TC-JUNK-004, TC-JUNK-005, TC-JUNK-006, TC-JUNK-007, TC-JUNK-008, TC-JUNK-009, TC-JUNK-010 | TC-SEARCH-019, TC-SEARCH-020, TC-JUNK-001, TC-JUNK-002, TC-JUNK-003, TC-JUNK-004, TC-JUNK-005, TC-JUNK-006, TC-JUNK-007, TC-JUNK-008, TC-JUNK-009, TC-JUNK-010 | PASS | — |
+| REQ-ANL-004 | (yêu cầu người dùng 2026-12-23) src/analyzer.js looksLikeCvDocument, looksLikeNonCandidate, keywordAlternatives; src/server.js rejectReason | Không giữ JD, tài liệu học, bài viết, quảng cáo, repo tài liệu; không loại oan CV ngoài IT; từ khoá khớp nguyên từ, đủ mọi chữ | Cao | TC-SEARCH-019, TC-SEARCH-020, TC-JUNK-001, TC-JUNK-002, TC-JUNK-003, TC-JUNK-004, TC-JUNK-005, TC-JUNK-006, TC-JUNK-007, TC-JUNK-008, TC-JUNK-009, TC-JUNK-010, TC-JUNK-011 | TC-SEARCH-019, TC-SEARCH-020, TC-JUNK-001, TC-JUNK-002, TC-JUNK-003, TC-JUNK-004, TC-JUNK-005, TC-JUNK-006, TC-JUNK-007, TC-JUNK-008, TC-JUNK-009, TC-JUNK-010, TC-JUNK-011 | PASS | — |
 | REQ-XRAY-004 | (yêu cầu người dùng 2026-12-23) ddgs-service/app.py; src/xray.js callDdgs, providerChain | Provider DDGS miễn phí qua service Python chạy kèm; auto: SearXNG → DDGS → Apify/Brave; lỗi rõ ràng | Trung bình | TC-DDGS-001, TC-DDGS-002, TC-DDGS-003, TC-DDGS-004, TC-DDGS-005, TC-DDGS-PY-001, TC-DDGS-PY-002, TC-DDGS-PY-003, TC-DDGS-PY-004, TC-DDGS-PY-005, TC-INT-002 | TC-DDGS-001, TC-DDGS-002, TC-DDGS-003, TC-DDGS-004, TC-DDGS-005, TC-DDGS-PY-001, TC-DDGS-PY-002, TC-DDGS-PY-003, TC-DDGS-PY-004, TC-DDGS-PY-005 | BLOCKED, PASS | Chưa có kết quả thật: IP máy dev bị chặn (TC-INT-002 BLOCKED) |
 | REQ-XRAY-005 | (yêu cầu người dùng 2026-12-23) src/xray.js createThrottle, breaker; src/server.js DEFAULT_MAX_PAGES | Chống bị chặn: giới hạn đồng thời + khoảng nghỉ, tạm ngưng nguồn bị CAPTCHA/429, cache 12 giờ, 3 trang/lượt | Cao | TC-BLOCK-001, TC-BLOCK-002, TC-BLOCK-003, TC-BLOCK-004, TC-BLOCK-005 | TC-BLOCK-001, TC-BLOCK-002, TC-BLOCK-003, TC-BLOCK-004, TC-BLOCK-005 | PASS | Hiệu quả thực tế (bớt bị chặn bao nhiêu) chưa đo được với engine thật; cache 12 giờ chưa có test riêng |
+| REQ-XRAY-006 | (yêu cầu người dùng 2026-12-24) src/xray.js callSerper | Provider Serper.dev (Google JSON API): key từ .env (nhiều key, tự chuyển khi hết credit), hạn mức tháng, đứng trước Apify/Brave trong auto | Trung bình | TC-SERPER-001, TC-SERPER-002, TC-SERPER-003, TC-SERPER-004, TC-SERPER-005, TC-SERPER-006, TC-SERPER-007, TC-SERPER-008, TC-SERPER-009, TC-SERPER-010, TC-SERPER-011, TC-INT-003 | TC-SERPER-001, TC-SERPER-002, TC-SERPER-003, TC-SERPER-004, TC-SERPER-005, TC-SERPER-006, TC-SERPER-007, TC-SERPER-008, TC-SERPER-009, TC-SERPER-010, TC-SERPER-011 | NOT_RUN, PASS | Chưa gọi Serper thật (TC-INT-003 NOT_RUN — không dùng key/credit của người dùng khi test) |
+| REQ-API-001 | (yêu cầu người dùng 2026-12-24) src/server.js /api/cv/providers, /api/cv/options | API đọc trạng thái nguồn & giá trị tham số; cần xác thực; không lộ API key | Cao | TC-INFO-001, TC-INFO-002, TC-INFO-003 | TC-INFO-001, TC-INFO-002, TC-INFO-003 | PASS | — |
+| REQ-API-002 | (yêu cầu người dùng 2026-12-24) src/store.js getStats/getById | Thống kê kho & xem 1 ứng viên theo id | Trung bình | TC-INFO-004, TC-INFO-005 | TC-INFO-004, TC-INFO-005 | PASS | — |
+| REQ-API-003 | src/swagger.js | Tài liệu OpenAPI khớp route và tham số thực tế | Thấp | TC-INFO-006 | TC-INFO-006 | PASS | Chưa kiểm schema từng field bằng validator OpenAPI |
 | REQ-XRAY-001 | src/xray.js:199-257 | Query X-Ray theo nền tảng, exclude, mode | Trung bình | TC-XRAY-001, TC-XRAY-002 | TC-XRAY-001, TC-XRAY-002 | PASS | — |
 | REQ-XRAY-002 | src/xray.js:121-131 | Lọc trang cá nhân | Thấp | TC-XRAY-003 | TC-XRAY-003 | PASS | — |
 | REQ-XRAY-003 | src/xray.js:29-33 | Mốc freshness | Thấp | TC-XRAY-004 | TC-XRAY-004 | PASS | — |
@@ -64,8 +68,8 @@
 
 ## Tổng hợp độ phủ yêu cầu
 
-- Yêu cầu xác định được: **59**; trong đó testable (đã có tiêu chí kiểm): **58** (loại REQ-PERF-001 vì chưa có SLA).
-- Design coverage (yêu cầu testable có ≥1 case): **58/58**.
-- Yêu cầu có test tự động: **54/58** (REQ-UI-001..004 chỉ có case thủ công, chưa chạy).
-- Yêu cầu mà mọi test tự động đều PASS: **53/58** (REQ-DETAIL-004 có test tự động nhưng SKIP → NEEDS_CLARIFICATION).
+- Yêu cầu xác định được: **60**; trong đó testable (đã có tiêu chí kiểm): **59** (loại REQ-PERF-001 vì chưa có SLA).
+- Design coverage (yêu cầu testable có ≥1 case): **59/59**.
+- Yêu cầu có test tự động: **55/59** (REQ-UI-001..004 chỉ có case thủ công, chưa chạy).
+- Yêu cầu mà mọi test tự động đều PASS: **54/59** (REQ-DETAIL-004 có test tự động nhưng SKIP → NEEDS_CLARIFICATION).
 - Đây là độ phủ **yêu cầu**, không phải độ phủ **mã nguồn** (code coverage xem qa/test-report.md).

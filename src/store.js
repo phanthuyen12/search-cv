@@ -40,8 +40,13 @@ function writeAll(list) {
   fs.renameSync(tmpFile, DB_FILE);
 }
 
+// Same rule as xray.normalizeUrlForDedup: a google.com/goto?url=<token> link is identified by its token
+const GOOGLE_REDIRECT_RX = /^https?:\/\/(www\.)?google\.[a-z.]+\/(goto|url)\?/i;
+
 function normalizeUrl(url) {
-  return String(url || '').trim().split('?')[0].replace(/\/+$/, '').toLowerCase();
+  const u = String(url || '').trim();
+  if (GOOGLE_REDIRECT_RX.test(u)) return u;
+  return u.split('?')[0].replace(/\/+$/, '').toLowerCase();
 }
 
 function upsertMany(candidates) {
@@ -193,6 +198,39 @@ function updateById(id, patch = {}) {
   return item;
 }
 
+function getById(id) {
+  return readAll().find((c) => c.id === id) || null;
+}
+
+/** Counts for the saved-CV dashboard: totals, by platform / pipeline status / seniority, recent additions. */
+function getStats() {
+  const db = readAll();
+  const now = Date.now();
+  const DAY = 24 * 3600 * 1000;
+  const count = (key) =>
+    db.reduce((acc, c) => {
+      const k = c[key] || 'unknown';
+      acc[k] = (acc[k] || 0) + 1;
+      return acc;
+    }, {});
+  const since = (ms) => db.filter((c) => c.created_at && now - Date.parse(c.created_at) <= ms).length;
+  const scores = db.map((c) => Number(c.active_score)).filter(Number.isFinite);
+  const latest = db.reduce((m, c) => (c.created_at && (!m || c.created_at > m) ? c.created_at : m), null);
+  return {
+    total: db.length,
+    by_platform: count('platform'),
+    by_pipeline_status: count('pipeline_status'),
+    by_seniority: count('seniority'),
+    with_contact: db.filter((c) => c.has_contact).length,
+    with_pdf: db.filter((c) => c.has_pdf).length,
+    added_last_24h: since(DAY),
+    added_last_7d: since(7 * DAY),
+    added_last_30d: since(30 * DAY),
+    avg_score: scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null,
+    latest_created_at: latest
+  };
+}
+
 function deleteById(id) {
   const db = readAll();
   const next = db.filter((c) => c.id !== id);
@@ -286,6 +324,8 @@ module.exports = {
   querySaved,
   updateById,
   deleteById,
+  getById,
+  getStats,
   getSeenIndex,
   isDuplicate,
   toCSV

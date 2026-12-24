@@ -78,6 +78,7 @@ async function startServer(env = {}) {
     SEARCH_TIMEOUT_MS: '3000',
     SEARCH_DELAY_MIN_MS: '0', // no anti-blocking pause between mock queries
     SEARCH_DELAY_MAX_MS: '0',
+    GOOGLE_REDIRECT_RESOLVE: 'false', // never ask the real google.com from tests
     REQUEST_LOG: 'false',
     ...env
   };

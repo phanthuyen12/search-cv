@@ -17,10 +17,22 @@ npm start
 |---|---|---|---|
 | `searxng` | Miễn phí | `docker compose up -d searxng` (cổng 8888) | Bing, DuckDuckGo, Brave, Yahoo, Qwant, Yandex, Mojeek, GitHub — xem `searxng/settings.yml` |
 | `ddgs` | Miễn phí | `docker compose up -d ddgs` (cổng 8899) hoặc PM2 | Service Python `ddgs-service/` (thư viện [`ddgs`](https://pypi.org/project/ddgs/)): DuckDuckGo, Brave, Mojeek, Yahoo, Startpage |
+| `serper` | Tốn credit | `SERPER_API_KEY` | Google qua [Serper.dev](https://serper.dev) (JSON API, nhanh, không bị CAPTCHA) |
 | `apify` | Tốn credit | `apikeydify.txt` | Google qua Apify |
 | `brave` | Tốn quota | `BRAVE_API_KEY` | Brave Search API |
 
-`SEARCH_PROVIDER=auto` (mặc định): SearXNG → DDGS → `SEARCH_FALLBACK_ORDER` (mặc định `apify,brave`), dừng khi đủ `BRAVE_FALLBACK_MIN_RESULTS` kết quả. Có thể ép một nguồn: `SEARCH_PROVIDER=searxng|ddgs|apify|brave`.
+`SEARCH_PROVIDER=auto` (mặc định): SearXNG → DDGS → Serper (nếu có `SERPER_API_KEY`) → `SEARCH_FALLBACK_ORDER` (mặc định `apify,brave`), dừng khi đủ `BRAVE_FALLBACK_MIN_RESULTS` kết quả. Có thể ép một nguồn: `SEARCH_PROVIDER=searxng|ddgs|serper|apify|brave`.
+
+Biến môi trường của Serper (đặt trong `.env`, **không** ghi key vào code):
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| `SERPER_API_KEY` | (trống = tắt) | API key từ https://serper.dev/api-key. Nhiều key: `key1,key2,key3` — dùng key hiện tại tới khi hết credit / bị từ chối rồi tự chuyển key sau ngay trong lượt tìm |
+| `SERPER_KEY_COOLDOWN_HOURS` | `24` | Key hết credit / sai bị tạm khoá chừng ấy giờ (trạng thái lưu ở `data/serper_keys_state.json`) |
+| `SERPER_MONTHLY_LIMIT` | `2500` | Hạn mức tự đặt mỗi tháng; đếm trong `data/serper_usage.json` |
+| `SERPER_GL` | `vn` | Quốc gia kết quả Google |
+| `SERPER_HL` | (không gửi) | Ngôn ngữ giao diện, ví dụ `vi` |
+| `SERPER_NUM` | `10` | Số kết quả mỗi truy vấn (10–100; số lớn có thể tốn nhiều credit hơn) |
 
 Biến môi trường của DDGS:
 
@@ -63,13 +75,17 @@ Khi một nguồn bị tạm ngưng, API chuyển ngay sang nguồn kế tiếp 
 - **OpenAPI JSON:** `https://uat-autopost.tnicorporation.com/api-docs.json`
 
 ## 2. Các API Endpoint chính
-- `GET /api/health` — Kiểm tra trạng thái API, SearXNG & Cache
+- `GET /api/health` — Kiểm tra trạng thái API, nguồn tìm kiếm & Cache (công khai)
 - `GET /api/cv/search?q=React&location=Ho+Chi+Minh&limit=25` — Tìm kiếm CV X-Ray v2 (mặc định quét cả 7 nguồn)
 - `GET /api/cv/detail?url=...` — Xem chi tiết & đọc sâu nội dung từ URL ứng viên / file PDF
 - `GET /api/cv/preview-query?q=React&location=HCM` — Xem trước câu X-Ray Query
+- `GET /api/cv/providers` — Nguồn đang dùng, thứ tự gọi, nguồn nào đang tạm ngưng, quota Serper/Brave/Apify, số Serper key còn dùng được (không trả key)
+- `GET /api/cv/options` — Giá trị hợp lệ của tham số tìm kiếm (nền tảng, cấp bậc, freshness, sort, trạng thái pipeline, nhãn lý do lọc)
 - `POST /api/cv/ingest` — Đẩy bài tìm việc từ Chrome Extension vào kho
 - `GET /api/cv/saved` — Tìm kiếm không dấu & lọc kho CV đã lưu
 - `GET /api/cv/saved/export` — Xuất file CSV (UTF-8 BOM)
+- `GET /api/cv/saved/stats` — Thống kê kho: tổng, theo nguồn / trạng thái / cấp bậc, có liên hệ, mới thêm 24h/7/30 ngày
+- `GET /api/cv/saved/:id` — Xem một ứng viên trong kho
 - `PATCH /api/cv/saved/:id` — Cập nhật `pipeline_status` & `notes`
 - `DELETE /api/cv/saved/:id` — Xóa ứng viên khỏi kho
 - `POST /api/admin/cache/clear` — Xóa Search Cache

@@ -8,6 +8,8 @@ brave-api-key-*.json
 # --- Runtime state (contains key status / usage / client keys) ---
 data/apify_keys_state.json
 data/brave_usage.json
+data/serper_usage.json
+data/serper_keys_state.json
 data/client_keys.json
 data/provider_keys.json
 data/*.tmp

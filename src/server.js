@@ -11,7 +11,12 @@ const {
   DEFAULT_SEARXNG_URL,
   DEFAULT_DDGS_URL,
   isPersonalPageUrl,
-  getProviderStatus
+  getProviderStatus,
+  providerChainLabel,
+  isGoogleRedirect,
+  normalizeUrlForDedup,
+  getProvidersInfo,
+  FRESHNESS_MAP
 } = require('./xray');
 
 // Pages scanned per request before stopping; the UI's "Tìm thêm" button continues from next_cursor.
@@ -186,6 +191,8 @@ function clampInt(val, fallback, min, max) {
 function matchesPlatformUrl(platform, url) {
   const u = String(url || '').toLowerCase();
   if (!u) return false;
+  // Unresolved google.com/goto link: the query itself (filetype:pdf / site:drive.google.com) fixed the source
+  if (isGoogleRedirect(u)) return platform === 'pdf' || platform === 'gdrive';
   switch (platform) {
     case 'linkedin':
       return u.includes('linkedin.com/posts/') || u.includes('linkedin.com/feed/update/') || u.includes('linkedin.com/pulse/');
@@ -281,6 +288,39 @@ app.get('/api/health', (_req, res) => {
     providers: getProviderStatus(),
     client_keys_count: keyStore.listClientKeys().length,
     cache: cache.stats()
+  });
+});
+
+// ==================== PROVIDERS & OPTIONS ====================
+// Which search sources are on / paused and how much quota is left (keys are never returned)
+app.get('/api/cv/providers', requireClientApiKey, (_req, res) => {
+  res.json({ ok: true, ...getProvidersInfo() });
+});
+
+const PLATFORM_LABELS = {
+  linkedin: 'LinkedIn Post',
+  linkedin_profile: 'LinkedIn Profile',
+  facebook: 'Facebook',
+  github: 'GitHub',
+  pdf: 'PDF CV',
+  gdrive: 'Google Drive CV',
+  portfolio: 'Portfolio',
+  personal_web: 'Website cá nhân'
+};
+
+// Valid values for the search parameters, for building a search form
+app.get('/api/cv/options', requireClientApiKey, (_req, res) => {
+  res.json({
+    ok: true,
+    platforms: SUPPORTED_PLATFORMS.map((key) => ({ key, label: PLATFORM_LABELS[key] || key })),
+    levels: ['intern', 'fresher', 'junior', 'middle', 'senior', 'lead'],
+    freshness: [...new Set(['any', ...Object.keys(FRESHNESS_MAP)])],
+    sort: ['score', 'relevance', 'freshness', 'experience'],
+    saved_sort: ['score', 'newest', 'experience'],
+    modes: ['broad', 'active'],
+    pipeline_statuses: ['new', 'contacted', 'interview', 'hired', 'rejected'],
+    filter_reasons: REJECT_LABELS,
+    limits: { limit_max: 10000, max_pages_default: DEFAULT_MAX_PAGES, max_pages_max: 50, saved_limit_max: 500 }
   });
 });
 
@@ -419,7 +459,7 @@ app.get('/api/cv/search', requireClientApiKey, async (req, res) => {
 
         for (const item of validRaw) {
           if (pending.length >= pendingCap(needed, verifyLinks)) break;
-          const normUrl = String(item.url || '').trim().split('?')[0].replace(/\/+$/, '').toLowerCase();
+          const normUrl = normalizeUrlForDedup(item.url);
           if (!normUrl || collectedUrls.has(normUrl)) continue;
           collectedUrls.add(normUrl);
 
@@ -601,7 +641,7 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
         pagesUsed++;
         roundsRun++;
         sendEvent('log', {
-          message: `Vòng ${roundsRun} [${strat.label}] · Trang ${currentPage} — đang truy vấn SearXNG...`
+          message: `Vòng ${roundsRun} [${strat.label}] · Trang ${currentPage} — đang truy vấn ${providerChainLabel()}...`
         });
 
         const raw = await executeXraySearch({
@@ -630,7 +670,7 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
 
         for (const item of validRaw) {
           if (pending.length >= pendingCap(needed, verifyLinks)) break;
-          const normUrl = String(item.url || '').trim().split('?')[0].replace(/\/+$/, '').toLowerCase();
+          const normUrl = normalizeUrlForDedup(item.url);
           if (!normUrl || collectedUrls.has(normUrl)) continue;
           collectedUrls.add(normUrl);
 
@@ -688,7 +728,7 @@ app.get('/api/cv/search-stream', requireClientApiKey, async (req, res) => {
         });
 
         sendEvent('log', {
-          message: `Vòng ${roundsRun} xong: +${batchAdded.length} CV (Tổng ${collected.length}/${targetLimit}) · Lọc rác: ${roundFiltered}${roundFiltered ? ` (${formatReasons(roundReasons)})` : ''} · Trùng: ${roundDupes}${raw.too_old ? ` · Quá cũ: ${raw.too_old}` : ''}${raw.cached ? ' · Cache' : ''}${raw.providers?.ddgs ? ` · DDGS: ${raw.providers.ddgs} truy vấn` : ''}${raw.providers?.apify ? ` · Apify: ${raw.providers.apify} truy vấn (key còn dùng được ${raw.apify_keys.available}/${raw.apify_keys.total})` : ''}${raw.providers?.brave ? ` · Brave: ${raw.providers.brave} truy vấn (${raw.brave_usage.used}/${raw.brave_usage.limit} tháng này)` : ''}`
+          message: `Vòng ${roundsRun} xong: +${batchAdded.length} CV (Tổng ${collected.length}/${targetLimit}) · Lọc rác: ${roundFiltered}${roundFiltered ? ` (${formatReasons(roundReasons)})` : ''} · Trùng: ${roundDupes}${raw.too_old ? ` · Quá cũ: ${raw.too_old}` : ''}${raw.cached ? ' · Cache' : ''}${raw.providers?.ddgs ? ` · DDGS: ${raw.providers.ddgs} truy vấn` : ''}${raw.providers?.serper ? ` · Serper: ${raw.providers.serper} truy vấn (${raw.serper_usage.used}/${raw.serper_usage.limit} tháng này${raw.serper_usage.keys_total > 1 ? `, key còn dùng được ${raw.serper_usage.keys_available}/${raw.serper_usage.keys_total}` : ''})` : ''}${raw.providers?.apify ? ` · Apify: ${raw.providers.apify} truy vấn (key còn dùng được ${raw.apify_keys.available}/${raw.apify_keys.total})` : ''}${raw.providers?.brave ? ` · Brave: ${raw.providers.brave} truy vấn (${raw.brave_usage.used}/${raw.brave_usage.limit} tháng này)` : ''}`
         });
         const roundWarnings = [...(raw.warnings || []), ...raw.items.filter((i) => i.error).map((i) => i.error)];
         if (roundWarnings.length) {
@@ -912,6 +952,11 @@ app.get('/api/cv/saved', requireClientApiKey, (req, res) => {
   });
 });
 
+// Saved-CV dashboard numbers (registered before /:id so "stats" is not read as an id)
+app.get('/api/cv/saved/stats', requireClientApiKey, (_req, res) => {
+  res.json({ ok: true, ...store.getStats() });
+});
+
 app.get('/api/cv/saved/export', requireClientApiKey, (req, res) => {
   const {
     q = '',
@@ -942,6 +987,12 @@ app.get('/api/cv/saved/export', requireClientApiKey, (req, res) => {
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="candidates_${stamp}.csv"`);
   res.send(csv);
+});
+
+app.get('/api/cv/saved/:id', requireClientApiKey, (req, res) => {
+  const candidate = store.getById(req.params.id);
+  if (!candidate) return res.status(404).json({ ok: false, error: 'Không tìm thấy ứng viên' });
+  res.json({ ok: true, candidate });
 });
 
 app.patch('/api/cv/saved/:id', requireClientApiKey, (req, res) => {
@@ -1024,6 +1075,6 @@ app.listen(PORT, () => {
   if (!auth.isConfigured()) {
     console.warn('⚠️  Chưa cấu hình HUB_USERNAME / HUB_PASSWORD / SESSION_SECRET (>=32 ký tự) trong .env — không ai đăng nhập được Hub.');
   }
-  console.log(`🚀 CV Search API (X-Ray v2 / SearXNG) đang chạy tại http://localhost:${PORT}`);
+  console.log(`🚀 CV Search API (X-Ray v2) đang chạy tại http://localhost:${PORT} · nguồn tìm kiếm: ${providerChainLabel()}`);
   console.log(`📖 Swagger UI: http://localhost:${PORT}/api-docs`);
 });

@@ -81,6 +81,14 @@ function hostOf(url) {
   }
 }
 
+function pathOf(url) {
+  try {
+    return new URL(url).pathname;
+  } catch (_) {
+    return '';
+  }
+}
+
 /** Read at most maxBytes of a response body, then stop downloading. */
 async function readLimited(res, maxBytes) {
   if (!res.body) return Buffer.alloc(0);
@@ -171,6 +179,9 @@ async function verifyCandidate(candidate, ctx = {}) {
   const checkedAt = new Date().toISOString();
 
   if (!host) return { status: 'dead', note: 'URL không hợp lệ', checked_at: checkedAt };
+  if (/^(www\.)?google\.[a-z.]+$/.test(host) && /^\/(goto|url)$/.test(pathOf(url))) {
+    return { status: 'unverified', note: 'Link chuyển hướng của Google — mở bằng trình duyệt để tới file', checked_at: checkedAt };
+  }
   if (LOGIN_WALL_HOSTS.some((d) => host === d || host.endsWith(`.${d}`))) {
     return { status: 'login_required', note: 'Cần đăng nhập, không kiểm tra tự động được', checked_at: checkedAt };
   }

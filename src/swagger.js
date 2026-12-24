@@ -1,9 +1,40 @@
 /**
- * OpenAPI 3.0.3 Specification — CV Search API (X-Ray v2 / SearXNG)
+ * OpenAPI 3.0.3 Specification — CV Search API (X-Ray v2: SearXNG / DDGS / Serper / Apify / Brave)
  */
 const { SUPPORTED_PLATFORMS } = require('./xray');
 
 const DEFAULT_PLATFORMS = SUPPORTED_PLATFORMS.join(',');
+
+// Same query parameters for /api/cv/search and /api/cv/search-stream
+const SEARCH_PARAMS = [
+          { name: 'q', in: 'query', required: true, schema: { type: 'string', default: 'React' }, description: 'Vị trí / từ khóa hoặc Boolean (vd: "React" OR "Vue")' },
+          { name: 'skills', in: 'query', schema: { type: 'string', example: 'TypeScript,Next.js' }, description: 'Kỹ năng bổ sung (cách nhau dấu phẩy)' },
+          { name: 'location', in: 'query', schema: { type: 'string', default: 'Ho Chi Minh' }, description: 'Khu vực (tự mở rộng đồng nghĩa: HCM, Ha Noi, Da Nang, Remote...)' },
+          { name: 'level', in: 'query', schema: { type: 'string', enum: ['', 'intern', 'fresher', 'junior', 'middle', 'senior', 'lead'] }, description: 'Cấp bậc ứng viên' },
+          { name: 'exclude', in: 'query', schema: { type: 'string', example: 'intern,freelance' }, description: 'Từ khóa loại trừ' },
+          { name: 'mode', in: 'query', schema: { type: 'string', enum: ['broad', 'active'], default: 'broad' }, description: 'broad: mở rộng nhiều CV (mặc định) | active: chỉ bài đang tìm việc' },
+          {
+            name: 'platforms',
+            in: 'query',
+            schema: { type: 'string', default: DEFAULT_PLATFORMS },
+            description: `Nền tảng quét (mặc định tất cả 8 nguồn): ${DEFAULT_PLATFORMS}. portfolio/personal_web loại trừ LinkedIn, Facebook và trang tuyển dụng`
+          },
+          { name: 'freshness', in: 'query', schema: { type: 'string', enum: ['any', 'day', '3days', 'week', 'month', '3months', '6months', 'year'], default: 'any' }, description: 'Chỉ lấy trang mới trong khoảng này (Google: after:YYYY-MM-DD). Hết kết quả mới thì mới mở rộng sang mọi thời điểm' },
+          { name: 'sort', in: 'query', schema: { type: 'string', enum: ['score', 'relevance', 'freshness', 'experience'], default: 'score' } },
+          { name: 'min_score', in: 'query', schema: { type: 'integer', default: 0, minimum: 0, maximum: 100 } },
+          { name: 'has_contact', in: 'query', schema: { type: 'boolean', default: false }, description: 'Chỉ lấy ứng viên có Email hoặc SĐT' },
+          { name: 'has_pdf', in: 'query', schema: { type: 'boolean', default: false }, description: 'Chỉ lấy ứng viên có file CV PDF / Google Drive PDF' },
+          { name: 'hide_hr', in: 'query', schema: { type: 'boolean', default: true }, description: 'Ẩn bài HR tuyển dụng / mẫu CV' },
+          { name: 'hide_hired', in: 'query', schema: { type: 'boolean', default: true }, description: 'Ẩn ứng viên đã nhận việc' },
+          { name: 'only_new', in: 'query', schema: { type: 'boolean', default: false }, description: 'Bỏ qua ứng viên đã có trong kho lưu' },
+          { name: 'save', in: 'query', schema: { type: 'boolean', default: false }, description: 'Tự động lưu kết quả vào DB' },
+          { name: 'page', in: 'query', schema: { type: 'integer', default: 1, minimum: 1 }, description: 'Trang bắt đầu quét' },
+          { name: 'limit', in: 'query', schema: { type: 'integer', default: 20, minimum: 1 }, description: 'Số lượng ứng viên sạch muốn nhận — dừng khi đủ hoặc đã quét max_pages trang' },
+          { name: 'max_pages', in: 'query', schema: { type: 'integer', default: 3, minimum: 1, maximum: 50 }, description: 'Số trang tối đa quét mỗi lần gọi (mặc định 3, đổi bằng SEARCH_MAX_PAGES)' },
+          { name: 'cursor', in: 'query', schema: { type: 'string', example: '0:7' }, description: 'Tìm thêm: truyền next_cursor của lần gọi trước để quét tiếp (has_more=false là đã hết)' },
+          { name: 'nocache', in: 'query', schema: { type: 'boolean', default: false }, description: 'Bỏ qua Search Cache' },
+          { name: 'verify', in: 'query', schema: { type: 'boolean', default: true }, description: 'Mở thử từng link: bỏ link chết / sai nội dung / Drive khoá quyền. Mỗi kết quả có link_check.status (ok, ok_file, login_required, unverified)' }
+];
 
 const swaggerSpec = {
   openapi: '3.0.3',
@@ -11,12 +42,14 @@ const swaggerSpec = {
     title: 'CV Search API — X-Ray v2',
     version: '2.0.0',
     description:
-      'API tìm kiếm ứng viên đa nền tảng (LinkedIn, Facebook, GitHub, PDF, Google Drive, Portfolio) sử dụng **X-Ray v2 (SearXNG self-host miễn phí 100%)**, lọc nhiễu tự động, xem chi tiết ứng viên, lưu kho chống trùng & xuất CSV.'
+      'API tìm kiếm ứng viên đa nền tảng (LinkedIn, Facebook, GitHub, PDF, Google Drive, Portfolio) bằng **X-Ray v2** (câu truy vấn `site:` / `filetype:`), lọc rác tự động (bài HR, JD, tài liệu, bài viết, sai từ khoá), xem chi tiết ứng viên, lưu kho chống trùng & xuất CSV.\n\n' +
+      '**Nguồn tìm kiếm** (`SEARCH_PROVIDER`): `auto` = SearXNG → DDGS → Serper → Apify → Brave (gọi tiếp khi thiếu kết quả, bỏ qua nguồn đang bị chặn); hoặc chỉ một nguồn: `searxng` | `ddgs` | `serper` | `apify` | `brave`. Xem cấu hình đang chạy tại `GET /api/cv/providers`.\n\n' +
+      '**Xác thực**: header `x-api-key` (hoặc `?api_key=`) — Client API Key do quản trị tạo trên Hub; Web Hub dùng phiên đăng nhập.'
   },
   servers: [{ url: '/', description: 'Current Server' }],
   tags: [
-    { name: 'Health', description: 'Trạng thái API, SearXNG & Cache' },
-    { name: 'CV Search (X-Ray v2)', description: 'Tìm kiếm ứng viên, xem chi tiết URL & xem trước X-Ray Query' },
+    { name: 'Health', description: 'Trạng thái API, nguồn tìm kiếm & Cache' },
+    { name: 'CV Search (X-Ray v2)', description: 'Tìm kiếm ứng viên, xem chi tiết URL, xem trước X-Ray Query, trạng thái nguồn & giá trị tham số' },
     { name: 'Saved CV & CRM', description: 'Ingest, lọc kho CV đã lưu, cập nhật pipeline & xuất CSV' },
     { name: 'Jobs (Chrome Worker)', description: 'Public API giao lệnh quét Google X-Ray cho Chrome Worker trên Ubuntu Server' },
     { name: 'Admin', description: 'Xóa Search Cache & quản lý x-api-key cho hệ thống đối tác' }
@@ -27,7 +60,7 @@ const swaggerSpec = {
         type: 'apiKey',
         in: 'header',
         name: 'x-api-key',
-        description: 'Client API Key tạo tại /api/admin/client-keys (hoặc truyền ?api_key=...). Mở tự do nếu chưa tạo key nào.'
+        description: 'Client API Key do quản trị tạo trên Hub (/api/admin/client-keys); có thể truyền ?api_key=... thay cho header. Bắt buộc với mọi /api/cv/* và /api/jobs/* khi không đăng nhập Hub (không có chế độ mở).'
       }
     },
     schemas: {
@@ -67,14 +100,35 @@ const swaggerSpec = {
           skills: { type: 'array', items: { type: 'string' }, example: ['React', 'Next.js', 'TypeScript'] },
           has_contact: { type: 'boolean' },
           has_pdf: { type: 'boolean' },
+          is_likely_hr: { type: 'boolean', description: 'Nghi là bài HR tuyển dụng' },
+          is_likely_hired: { type: 'boolean', description: 'Có thể đã nhận việc' },
+          is_cv_document: { type: 'boolean', nullable: true, description: 'Chỉ pdf/gdrive: false = tài liệu không phải CV (JD, slide, báo cáo...); null với nguồn khác' },
+          is_non_candidate: { type: 'boolean', description: 'Chỉ nguồn hồ sơ/bài đăng: true = bài viết, quảng cáo, repo tài liệu' },
+          keyword_matched: { type: 'boolean', nullable: true, description: 'Kết quả có chữ đặc trưng của từ khoá; null khi không có từ khoá' },
+          matched_signals: { type: 'array', items: { type: 'string' }, example: ['tìm việc', 'open to work'] },
+          matched_query_terms: { type: 'array', items: { type: 'string' } },
           contacts: {
             type: 'object',
             properties: {
               emails: { type: 'array', items: { type: 'string' } },
-              phones: { type: 'array', items: { type: 'string' } }
+              phones: { type: 'array', items: { type: 'string' } },
+              other_emails: { type: 'array', items: { type: 'string' }, description: 'Email trong snippet nhưng có thể của người khác (HR, công ty)' },
+              other_phones: { type: 'array', items: { type: 'string' } }
             }
           },
-          profiles: { type: 'object', additionalProperties: { type: 'string' } }
+          profiles: { type: 'object', additionalProperties: { type: 'string' } },
+          link_check: {
+            type: 'object',
+            description: 'Có khi verify=true',
+            properties: {
+              status: { type: 'string', enum: ['ok', 'ok_file', 'login_required', 'unverified'] },
+              note: { type: 'string' },
+              http: { type: 'integer', nullable: true }
+            }
+          },
+          redirect_url: { type: 'string', description: 'Link google.com/goto gốc khi đã đổi được sang link thật' },
+          created_at: { type: 'string', format: 'date-time', description: 'Chỉ với ứng viên trong kho' },
+          updated_at: { type: 'string', format: 'date-time', description: 'Chỉ với ứng viên trong kho' }
         }
       },
       IngestItem: {
@@ -94,46 +148,46 @@ const swaggerSpec = {
     '/api/health': {
       get: {
         tags: ['Health'],
-        summary: 'Kiểm tra trạng thái API, SearXNG & Cache',
-        responses: { 200: { description: 'Trạng thái hệ thống' } }
+        summary: 'Kiểm tra trạng thái API, nguồn tìm kiếm & Cache (công khai)',
+        responses: {
+          200: {
+            description: 'Trạng thái hệ thống',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    ok: { type: 'boolean' },
+                    version: { type: 'string', example: '2.0.0' },
+                    searxng_url: { type: 'string' },
+                    ddgs_url: { type: 'string', nullable: true },
+                    supported_platforms: { type: 'array', items: { type: 'string' } },
+                    providers: {
+                      type: 'object',
+                      description: 'Nguồn nào đang tạm ngưng vì bị chặn (CAPTCHA/429/403) và tới lúc nào',
+                      additionalProperties: {
+                        type: 'object',
+                        properties: { paused: { type: 'boolean' }, until: { type: 'string', format: 'date-time' }, reason: { type: 'string' } }
+                      }
+                    },
+                    client_keys_count: { type: 'integer' },
+                    cache: { type: 'object' }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     '/api/cv/search': {
       get: {
         tags: ['CV Search (X-Ray v2)'],
-        summary: 'Tìm kiếm CV ứng viên đa nền tảng (mặc định X-Ray v2 / SearXNG)',
+        summary: 'Tìm kiếm CV ứng viên đa nền tảng (X-Ray v2 qua nguồn tìm kiếm đang cấu hình)',
         description:
-          'Quét song song đa nền tảng & nhiều trang qua SearXNG, tự động lọc bài HR/mẫu CV/sai từ khóa, trích xuất kỹ năng/cấp bậc/liên hệ và hỗ trợ TTL Cache.',
+          'Quét đa nền tảng & nhiều trang qua nguồn tìm kiếm đang cấu hình (SearXNG / DDGS / Serper / Apify / Brave — xem `GET /api/cv/providers`), tự lọc rác (HR, JD, tài liệu, bài viết, sai từ khoá, link chết), trích xuất tên/kỹ năng/cấp bậc/liên hệ, có cache.\n\nMỗi kết quả bị loại được đếm theo lý do trong `filter_reasons` (danh sách lý do: `GET /api/cv/options`). Gọi lại với `cursor=next_cursor` để quét tiếp.',
         security: [{ ApiKeyAuth: [] }],
-        parameters: [
-          { name: 'q', in: 'query', required: true, schema: { type: 'string', default: 'React' }, description: 'Vị trí / từ khóa hoặc Boolean (vd: "React" OR "Vue")' },
-          { name: 'skills', in: 'query', schema: { type: 'string', example: 'TypeScript,Next.js' }, description: 'Kỹ năng bổ sung (cách nhau dấu phẩy)' },
-          { name: 'location', in: 'query', schema: { type: 'string', default: 'Ho Chi Minh' }, description: 'Khu vực (tự mở rộng đồng nghĩa: HCM, Ha Noi, Da Nang, Remote...)' },
-          { name: 'level', in: 'query', schema: { type: 'string', enum: ['', 'intern', 'fresher', 'junior', 'middle', 'senior', 'lead'] }, description: 'Cấp bậc ứng viên' },
-          { name: 'exclude', in: 'query', schema: { type: 'string', example: 'intern,freelance' }, description: 'Từ khóa loại trừ' },
-          { name: 'mode', in: 'query', schema: { type: 'string', enum: ['broad', 'active'], default: 'broad' }, description: 'broad: mở rộng nhiều CV (mặc định) | active: chỉ bài đang tìm việc' },
-          {
-            name: 'platforms',
-            in: 'query',
-            schema: { type: 'string', default: DEFAULT_PLATFORMS },
-            description: `Nền tảng quét (mặc định tất cả 8 nguồn): ${DEFAULT_PLATFORMS}. portfolio/personal_web loại trừ LinkedIn, Facebook và trang tuyển dụng`
-          },
-          { name: 'freshness', in: 'query', schema: { type: 'string', enum: ['any', 'day', '3days', 'week', 'month', '3months', '6months', 'year'], default: 'any' }, description: 'Chỉ lấy trang mới trong khoảng này (Google: after:YYYY-MM-DD). Hết kết quả mới thì mới mở rộng sang mọi thời điểm' },
-          { name: 'sort', in: 'query', schema: { type: 'string', enum: ['score', 'relevance', 'freshness', 'experience'], default: 'score' } },
-          { name: 'min_score', in: 'query', schema: { type: 'integer', default: 0, minimum: 0, maximum: 100 } },
-          { name: 'has_contact', in: 'query', schema: { type: 'boolean', default: false }, description: 'Chỉ lấy ứng viên có Email hoặc SĐT' },
-          { name: 'has_pdf', in: 'query', schema: { type: 'boolean', default: false }, description: 'Chỉ lấy ứng viên có file CV PDF / Google Drive PDF' },
-          { name: 'hide_hr', in: 'query', schema: { type: 'boolean', default: true }, description: 'Ẩn bài HR tuyển dụng / mẫu CV' },
-          { name: 'hide_hired', in: 'query', schema: { type: 'boolean', default: true }, description: 'Ẩn ứng viên đã nhận việc' },
-          { name: 'only_new', in: 'query', schema: { type: 'boolean', default: false }, description: 'Bỏ qua ứng viên đã có trong kho lưu' },
-          { name: 'save', in: 'query', schema: { type: 'boolean', default: false }, description: 'Tự động lưu kết quả vào DB' },
-          { name: 'page', in: 'query', schema: { type: 'integer', default: 1, minimum: 1 }, description: 'Trang bắt đầu quét' },
-          { name: 'limit', in: 'query', schema: { type: 'integer', default: 20, minimum: 1 }, description: 'Số lượng ứng viên sạch muốn nhận — dừng khi đủ hoặc đã quét max_pages trang' },
-          { name: 'max_pages', in: 'query', schema: { type: 'integer', default: 3, minimum: 1, maximum: 50 }, description: 'Số trang tối đa quét mỗi lần gọi (mặc định 3, đổi bằng SEARCH_MAX_PAGES)' },
-          { name: 'cursor', in: 'query', schema: { type: 'string', example: '0:7' }, description: 'Tìm thêm: truyền next_cursor của lần gọi trước để quét tiếp (has_more=false là đã hết)' },
-          { name: 'nocache', in: 'query', schema: { type: 'boolean', default: false }, description: 'Bỏ qua Search Cache' },
-          { name: 'verify', in: 'query', schema: { type: 'boolean', default: true }, description: 'Mở thử từng link: bỏ link chết / sai nội dung / Drive khoá quyền. Mỗi kết quả có link_check.status (ok, ok_file, login_required, unverified)' }
-        ],
+        parameters: SEARCH_PARAMS,
         responses: {
           200: {
             description: 'Danh sách ứng viên đã phân tích',
@@ -147,9 +201,27 @@ const swaggerSpec = {
                     engine: { type: 'string', example: 'xray-v2-searxng' },
                     cached: { type: 'boolean' },
                     total: { type: 'integer' },
-                    filtered_out: { type: 'integer' },
+                    requested_limit: { type: 'integer', example: 20 },
+                    filtered_out: { type: 'integer', description: 'Số kết quả bị loại (tổng của filter_reasons)' },
+                    filter_reasons: {
+                      type: 'object',
+                      additionalProperties: { type: 'integer' },
+                      example: { no_contact: 6, no_keyword: 3, not_cv: 2 },
+                      description: 'Số kết quả bị loại theo từng lý do (nhãn: GET /api/cv/options → filter_reasons)'
+                    },
+                    skipped_duplicates: { type: 'integer', description: 'Bỏ qua vì đã có trong kho (only_new=true)' },
+                    pages_scanned: { type: 'string', example: '3 trang (Cơ bản)' },
+                    rounds_run: { type: 'integer' },
+                    has_more: { type: 'boolean' },
+                    next_cursor: { type: 'string', nullable: true, example: '0:4', description: 'Truyền vào cursor để quét tiếp' },
                     facets: { type: 'object' },
                     queries: { type: 'object' },
+                    saved: { type: 'object', nullable: true, description: 'Kết quả lưu kho khi save=true: { inserted, updated, total }' },
+                    errors: {
+                      type: 'array',
+                      description: 'Lỗi từ nguồn tìm kiếm (không làm hỏng cả lượt tìm), ví dụ "SearXNG bị chặn: ...", "Serper 403: ..."',
+                      items: { type: 'object', properties: { platform: { type: 'string' }, error: { type: 'string' } } }
+                    },
                     results: { type: 'array', items: { $ref: '#/components/schemas/Candidate' } }
                   }
                 }
@@ -165,14 +237,9 @@ const swaggerSpec = {
       get: {
         tags: ['CV Search (X-Ray v2)'],
         summary: 'Tìm kiếm CV dạng Streaming (SSE) — trả log & ứng viên từng trang và hỗ trợ Stop',
-        description: 'Nhận cùng bộ tham số như `/api/cv/search`, trả về Server-Sent Events (`log`, `batch`, `done`). Đóng kết nối để dừng ngay lập tức.',
+        description: 'Nhận cùng bộ tham số như `/api/cv/search`, trả về Server-Sent Events: `log` (tiến trình, lý do lọc từng vòng, nguồn đang dùng), `batch` (ứng viên mới của vòng), `done` (tổng kết, có `filter_reasons`, `next_cursor`). Đóng kết nối để dừng ngay lập tức.',
         security: [{ ApiKeyAuth: [] }],
-        parameters: [
-          { name: 'q', in: 'query', required: true, schema: { type: 'string', default: 'React' } },
-          { name: 'location', in: 'query', schema: { type: 'string', default: 'Ho Chi Minh' } },
-          { name: 'limit', in: 'query', schema: { type: 'integer', default: 20 } },
-          { name: 'has_pdf', in: 'query', schema: { type: 'boolean', default: false } }
-        ],
+        parameters: SEARCH_PARAMS,
         responses: {
           200: { description: 'SSE stream (`text/event-stream`)' }
         }
@@ -195,7 +262,7 @@ const swaggerSpec = {
     '/api/cv/preview-query': {
       get: {
         tags: ['CV Search (X-Ray v2)'],
-        summary: 'Xem trước câu X-Ray v2 Query sẽ gửi tới SearXNG',
+        summary: 'Xem trước câu X-Ray v2 Query sẽ gửi tới nguồn tìm kiếm (theo từng nền tảng)',
         security: [{ ApiKeyAuth: [] }],
         parameters: [
           { name: 'q', in: 'query', schema: { type: 'string', default: 'React' } },
@@ -207,6 +274,89 @@ const swaggerSpec = {
           { name: 'platforms', in: 'query', schema: { type: 'string', default: DEFAULT_PLATFORMS } }
         ],
         responses: { 200: { description: 'Câu query X-Ray theo từng nền tảng' } }
+      }
+    },
+    '/api/cv/providers': {
+      get: {
+        tags: ['CV Search (X-Ray v2)'],
+        summary: 'Trạng thái nguồn tìm kiếm: đang bật / tạm ngưng, thứ tự gọi, quota Serper/Brave/Apify',
+        description: 'Không bao giờ trả API key. `usage.serper.keys_available/keys_total`: số Serper key còn dùng được (key hết credit tự chuyển).',
+        security: [{ ApiKeyAuth: [] }],
+        responses: {
+          200: {
+            description: 'Cấu hình nguồn đang chạy',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    ok: { type: 'boolean' },
+                    mode: { type: 'string', enum: ['auto', 'searxng', 'ddgs', 'serper', 'apify', 'brave'], example: 'serper' },
+                    chain: { type: 'array', items: { type: 'string' }, example: ['serper'] },
+                    chain_label: { type: 'string', example: 'Serper' },
+                    fallback_min_results: { type: 'integer', example: 3 },
+                    providers: {
+                      type: 'object',
+                      additionalProperties: {
+                        type: 'object',
+                        properties: {
+                          label: { type: 'string' },
+                          enabled: { type: 'boolean' },
+                          in_chain: { type: 'boolean' },
+                          paused: { type: 'boolean' },
+                          until: { type: 'string', format: 'date-time' },
+                          reason: { type: 'string' }
+                        }
+                      }
+                    },
+                    usage: {
+                      type: 'object',
+                      properties: {
+                        serper: { type: 'object', example: { month: '2026-12', used: 40, limit: 2500, enabled: true, keys_total: 2, keys_available: 2 } },
+                        brave: { type: 'object', example: { month: '2026-12', used: 0, limit: 900, enabled: true } },
+                        apify: { type: 'object', example: { total: 3, available: 2, exhausted: 1 } }
+                      }
+                    },
+                    anti_blocking: { type: 'object', example: { concurrency: 2, delay_ms: [1000, 3000], block_cooldown_min: 15, cache_ttl_hours: 12 } }
+                  }
+                }
+              }
+            }
+          },
+          401: { description: 'Unauthorized' }
+        }
+      }
+    },
+    '/api/cv/options': {
+      get: {
+        tags: ['CV Search (X-Ray v2)'],
+        summary: 'Danh sách giá trị hợp lệ cho tham số tìm kiếm (để dựng form)',
+        security: [{ ApiKeyAuth: [] }],
+        responses: {
+          200: {
+            description: 'platforms, levels, freshness, sort, modes, pipeline_statuses, filter_reasons (key → nhãn), limits',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    ok: { type: 'boolean' },
+                    platforms: { type: 'array', items: { type: 'object', properties: { key: { type: 'string' }, label: { type: 'string' } } } },
+                    levels: { type: 'array', items: { type: 'string' } },
+                    freshness: { type: 'array', items: { type: 'string' } },
+                    sort: { type: 'array', items: { type: 'string' } },
+                    saved_sort: { type: 'array', items: { type: 'string' } },
+                    modes: { type: 'array', items: { type: 'string' } },
+                    pipeline_statuses: { type: 'array', items: { type: 'string' } },
+                    filter_reasons: { type: 'object', additionalProperties: { type: 'string' }, example: { no_contact: 'thiếu Email/SĐT', not_cv: 'file không phải CV' } },
+                    limits: { type: 'object' }
+                  }
+                }
+              }
+            }
+          },
+          401: { description: 'Unauthorized' }
+        }
       }
     },
     '/api/cv/ingest': {
@@ -270,7 +420,58 @@ const swaggerSpec = {
         }
       }
     },
+    '/api/cv/saved/stats': {
+      get: {
+        tags: ['Saved CV & CRM'],
+        summary: 'Thống kê kho CV: tổng, theo nguồn / trạng thái / cấp bậc, có liên hệ, mới thêm 24h/7/30 ngày',
+        security: [{ ApiKeyAuth: [] }],
+        responses: {
+          200: {
+            description: 'Số liệu kho',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    ok: { type: 'boolean' },
+                    total: { type: 'integer', example: 120 },
+                    by_platform: { type: 'object', additionalProperties: { type: 'integer' }, example: { pdf: 40, linkedin_profile: 60 } },
+                    by_pipeline_status: { type: 'object', additionalProperties: { type: 'integer' }, example: { new: 100, contacted: 15, interview: 5 } },
+                    by_seniority: { type: 'object', additionalProperties: { type: 'integer' } },
+                    with_contact: { type: 'integer' },
+                    with_pdf: { type: 'integer' },
+                    added_last_24h: { type: 'integer' },
+                    added_last_7d: { type: 'integer' },
+                    added_last_30d: { type: 'integer' },
+                    avg_score: { type: 'integer', nullable: true },
+                    latest_created_at: { type: 'string', format: 'date-time', nullable: true }
+                  }
+                }
+              }
+            }
+          },
+          401: { description: 'Unauthorized' }
+        }
+      }
+    },
     '/api/cv/saved/{id}': {
+      get: {
+        tags: ['Saved CV & CRM'],
+        summary: 'Xem một ứng viên trong kho theo id',
+        security: [{ ApiKeyAuth: [] }],
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+        responses: {
+          200: {
+            description: 'Ứng viên',
+            content: {
+              'application/json': {
+                schema: { type: 'object', properties: { ok: { type: 'boolean' }, candidate: { $ref: '#/components/schemas/Candidate' } } }
+              }
+            }
+          },
+          404: { description: 'Không tìm thấy ứng viên', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+        }
+      },
       patch: {
         tags: ['Saved CV & CRM'],
         summary: 'Cập nhật trạng thái tuyển dụng (pipeline_status) và ghi chú (notes)',

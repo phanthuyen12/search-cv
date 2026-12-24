@@ -70,13 +70,25 @@ test.describe('Lọc rác (src/analyzer.js)', () => {
     assert.equal(rjs.keyword_matched, true);
   });
 
-  test('TC-JUNK-009 từ khoá nhiều chữ cần đủ mọi chữ; "OR" chỉ cần một vế; không có từ khoá -> null', () => {
-    const partial = run({ platform: 'linkedin_profile', url: 'https://www.linkedin.com/in/bui-i', title: 'Bui Van I - Brand Marketing', snippet: '' }, 'Digital Marketing');
+  test('TC-JUNK-009 cần khớp 1 chữ đặc trưng (chữ chung như "Developer" không đủ); "OR" chỉ cần một vế; không có từ khoá -> null', () => {
+    // Snippet is ~150 chars: Google matched the full file, so one distinctive word ("Laravel") is enough
+    const laravel = run({ platform: 'pdf', url: 'http://dev.example/se.pdf', title: 'PHAM GIA BAO - Fullstack Developer', snippet: 'Built CMS and LMS platforms in Laravel, React' }, '("PHP Developer" OR "Backend Developer") "Laravel"');
+    const genericOnly = run({ platform: 'linkedin_profile', url: 'https://www.linkedin.com/in/bui-i', title: 'Bui Van I - Senior Java Developer', snippet: '' }, 'React Developer');
     const orKw = run({ platform: 'linkedin_profile', url: 'https://www.linkedin.com/in/dang-h', title: 'Dang Van H - Vue.js Developer', snippet: '' }, 'React OR Vue');
     const none = analyzeCandidate({ source_url: 'https://example.com/cv/le-van-c', title: 'Le Van C CV' });
-    assert.equal(partial.keyword_matched, false);
+    assert.equal(laravel.keyword_matched, true);
+    assert.equal(genericOnly.keyword_matched, false, 'chỉ khớp "Developer" thì không tính');
     assert.equal(orKw.keyword_matched, true);
     assert.equal(none.keyword_matched, null);
+  });
+
+  test('TC-JUNK-011 PDF đứng tên người nhưng snippet không có mục CV vẫn là CV; tên kiểu camelCase không phải người', () => {
+    const named = run({ platform: 'pdf', url: 'https://www.doangia.net/files/HuuHa_Doan_Resume.pdf', title: 'HUU HA DOAN', snippet: 'Working as php developer in Warehouse team using laravel framework ... Dalat University' }, 'Laravel');
+    const report = run({ platform: 'pdf', url: 'https://topdev.example/report.pdf', title: 'EN_TopDev_VietnamITMarketR...', snippet: 'React, Java, Laravel are ... Vietnam Web Summit' }, 'Laravel');
+    assert.equal(named.candidate_name, 'Huu Ha Doan');
+    assert.equal(named.is_cv_document, true);
+    assert.equal(report.candidate_name, null);
+    assert.equal(report.is_cv_document, false);
   });
 
   test('TC-JUNK-010 chức danh ngoài IT không bị nhận nhầm là tên người', () => {

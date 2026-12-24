@@ -258,8 +258,63 @@ function buildXrayQuery({
   return `${base} ${contactClause} ${neg}`.replace(/\s+/g, ' ').trim();
 }
 
+/* ------------------------------------------------------------------ */
+/* Google redirect links                                                */
+/* Google (via Serper/Apify) now often returns https://www.google.com/goto?url=<opaque>   */
+/* instead of the real result URL. Ask Google once (302 Location) for the real URL;     */
+/* when Google answers with its JS interstitial instead, keep the redirect link —       */
+/* it still opens the right file in a browser.                                          */
+/* ------------------------------------------------------------------ */
+const GOOGLE_REDIRECT_RX = /^https?:\/\/(www\.)?google\.[a-z.]+\/(goto|url)\?/i;
+const redirectCache = new Map(); // redirect URL -> real URL or null
+const REDIRECT_CACHE_MAX = 2000;
+const redirectTimeoutMs = () => intEnv('GOOGLE_REDIRECT_TIMEOUT_MS', 5000);
+
+const isGoogleRedirect = (url) => GOOGLE_REDIRECT_RX.test(String(url || ''));
+
+async function resolveGoogleRedirect(url) {
+  if (String(process.env.GOOGLE_REDIRECT_RESOLVE || 'true').toLowerCase() === 'false') return null;
+  if (redirectCache.has(url)) return redirectCache.get(url);
+  let real = null;
+  try {
+    const u = new URL(url);
+    // /url?q=https://... carries the target in clear text
+    const direct = u.searchParams.get('q') || u.searchParams.get('url') || '';
+    if (/^https?:\/\//i.test(direct) && !isGoogleRedirect(direct)) real = direct;
+    if (!real) {
+      const res = await fetch(url, {
+        redirect: 'manual',
+        headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36' },
+        signal: AbortSignal.timeout(redirectTimeoutMs())
+      });
+      const loc = res.headers.get('location') || '';
+      if (res.status >= 300 && res.status < 400 && /^https?:\/\//i.test(loc) && !isGoogleRedirect(loc)) real = loc;
+      res.body?.cancel?.().catch?.(() => {});
+    }
+  } catch (_) {
+    /* timeout / network: keep the redirect link */
+  }
+  if (redirectCache.size >= REDIRECT_CACHE_MAX) redirectCache.delete(redirectCache.keys().next().value);
+  redirectCache.set(url, real);
+  return real;
+}
+
+/** Replace Google redirect links by the real URL where Google tells us; mark the rest. */
+async function resolveRedirects(items) {
+  return Promise.all(
+    items.map(async (item) => {
+      if (!isGoogleRedirect(item.url)) return item;
+      const real = await resolveGoogleRedirect(item.url);
+      return real ? { ...item, url: real, redirect_url: item.url } : { ...item, unresolved_redirect: true };
+    })
+  );
+}
+
 function normalizeUrlForDedup(url) {
-  return String(url || '').trim().split('?')[0].replace(/\/+$/, '').toLowerCase();
+  const u = String(url || '').trim();
+  // google.com/goto?url=<token>: the query string IS the identity (case-sensitive token)
+  if (isGoogleRedirect(u)) return u;
+  return u.split('?')[0].replace(/\/+$/, '').toLowerCase();
 }
 
 async function fetchSearXNGPage(baseUrl, query, { searxTimeRange, pageno, hl }) {
@@ -400,7 +455,7 @@ function createThrottle() {
 }
 
 const breakers = new Map(); // provider -> { strikes, softStrikes, openUntil, reason }
-const PROVIDER_LABELS = { searxng: 'SearXNG', ddgs: 'DDGS', brave: 'Brave', apify: 'Apify' };
+const PROVIDER_LABELS = { searxng: 'SearXNG', ddgs: 'DDGS', serper: 'Serper', brave: 'Brave', apify: 'Apify' };
 
 /** 'hard' = the engine refused us (CAPTCHA/429/403); 'soft' = timeout; null = any other error */
 function blockKind(err) {
@@ -464,7 +519,7 @@ const braveKey = () => String(process.env.BRAVE_API_KEY || '').trim();
 const braveMonthlyLimit = () => parseInt(process.env.BRAVE_MONTHLY_LIMIT || '900', 10);
 const searchProvider = () => {
   const p = String(process.env.SEARCH_PROVIDER || 'auto').trim().toLowerCase();
-  return ['auto', 'searxng', 'ddgs', 'brave', 'apify'].includes(p) ? p : 'auto';
+  return ['auto', 'searxng', 'ddgs', 'serper', 'brave', 'apify'].includes(p) ? p : 'auto';
 };
 const fallbackMinResults = () => parseInt(process.env.BRAVE_FALLBACK_MIN_RESULTS || '3', 10);
 
@@ -540,6 +595,185 @@ async function callBrave(query, { freshness = 'month', page = 1 } = {}) {
       snippet: [item.description, ...(item.extra_snippets || [])].filter(Boolean).join(' '),
       date: item.page_age || null
     }));
+}
+
+/* ------------------------------------------------------------------ */
+/* Serper.dev provider — Google results over a JSON API (paid credits)  */
+/* SERPER_API_KEY in .env; SERPER_MONTHLY_LIMIT caps our own usage.     */
+/* ------------------------------------------------------------------ */
+const SERPER_USAGE_FILE = path.join(__dirname, '..', 'data', 'serper_usage.json');
+const SERPER_KEYS_STATE_FILE = path.join(__dirname, '..', 'data', 'serper_keys_state.json');
+/** SERPER_API_KEY may hold several keys: "key1,key2,key3". */
+const serperKeys = () => [
+  ...new Set(
+    String(process.env.SERPER_API_KEY || '')
+      .split(/[,;\s]+/)
+      .map((k) => k.trim())
+      .filter(Boolean)
+  )
+];
+const serperUrl = () => String(process.env.SERPER_URL || 'https://google.serper.dev/search').trim();
+const serperMonthlyLimit = () => intEnv('SERPER_MONTHLY_LIMIT', 2500);
+const serperNum = () => Math.min(Math.max(intEnv('SERPER_NUM', 10), 10), 100);
+const serperCooldownMs = () => intEnv('SERPER_KEY_COOLDOWN_HOURS', 24) * 3600 * 1000;
+const serperKeyId = (key) => require('crypto').createHash('sha256').update(key).digest('hex').slice(0, 12);
+let serperCursor = 0; // index of the key in use; it stays until that key fails
+
+function readSerperUsage() {
+  try {
+    const data = JSON.parse(fs.readFileSync(SERPER_USAGE_FILE, 'utf8'));
+    if (data && data.month === currentMonth()) return data;
+  } catch (_) {
+    /* missing or corrupt file: start fresh */
+  }
+  return { month: currentMonth(), count: 0 };
+}
+
+function writeJsonAtomic(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+function readSerperKeyState() {
+  try {
+    return JSON.parse(fs.readFileSync(SERPER_KEYS_STATE_FILE, 'utf8')) || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+/** A key parked after "no credits" / "unauthorized" comes back after SERPER_KEY_COOLDOWN_HOURS. */
+function serperKeyAvailable(state, key) {
+  const e = state[serperKeyId(key)];
+  return !e || !e.retryAt || Date.now() >= e.retryAt;
+}
+
+function parkSerperKey(key, status, reason) {
+  const state = readSerperKeyState();
+  state[serperKeyId(key)] = { status, reason: String(reason).slice(0, 140), retryAt: Date.now() + serperCooldownMs(), updatedAt: new Date().toISOString() };
+  writeJsonAtomic(SERPER_KEYS_STATE_FILE, state);
+}
+
+function clearSerperKey(key) {
+  const state = readSerperKeyState();
+  const id = serperKeyId(key);
+  if (state[id]) {
+    delete state[id];
+    writeJsonAtomic(SERPER_KEYS_STATE_FILE, state);
+  }
+}
+
+function getSerperUsage() {
+  const usage = readSerperUsage();
+  const keys = serperKeys();
+  const state = readSerperKeyState();
+  const available = keys.filter((k) => serperKeyAvailable(state, k)).length;
+  return { month: usage.month, used: usage.count, limit: serperMonthlyLimit(), enabled: keys.length > 0, keys_total: keys.length, keys_available: available };
+}
+
+/** Reserve one Serper request against the monthly cap. Returns false when the cap is reached. */
+function reserveSerperRequest() {
+  const usage = readSerperUsage();
+  if (usage.count >= serperMonthlyLimit()) return false;
+  usage.count++;
+  writeJsonAtomic(SERPER_USAGE_FILE, usage);
+  return true;
+}
+
+/** 'exhausted' (no credits), 'invalid' (bad key), 'rate' (429, try another key now) or null (not the key's fault). */
+function classifySerperError(status, msg) {
+  const t = String(msg || '').toLowerCase();
+  if (/credit|quota|balance|limit exceeded|payment/.test(t) || status === 402) return 'exhausted';
+  if (status === 401 || /unauthori[sz]ed|invalid api key|invalid key|api key/.test(t)) return 'invalid';
+  if (status === 403) return 'exhausted';
+  if (status === 429) return 'rate';
+  return null;
+}
+
+const serperKeyTag = (key) => `key#${serperKeyId(key).slice(0, 6)}`;
+
+async function callSerper(query, { freshness = 'month', page = 1 } = {}) {
+  const keys = serperKeys();
+  if (!keys.length) throw new Error('Serper: chưa cấu hình SERPER_API_KEY');
+  if (!reserveSerperRequest()) {
+    throw new Error(`Serper: đã dùng hết giới hạn ${serperMonthlyLimit()} lượt/tháng (SERPER_MONTHLY_LIMIT)`);
+  }
+
+  // Google honours `after:` exactly (same as the Apify provider)
+  const cutoff = freshnessCutoff(freshness);
+  const body = {
+    q: cutoff ? `${query} after:${cutoff}` : query,
+    gl: process.env.SERPER_GL || 'vn',
+    num: serperNum(),
+    page: Math.max(page, 1)
+  };
+  if (process.env.SERPER_HL) body.hl = process.env.SERPER_HL;
+
+  // Keep using the current key; when it is out of credit / rejected, park it and move to the next one
+  const failures = [];
+  let lastStatus = 403;
+  const state = readSerperKeyState();
+  for (let attempt = 0; attempt < keys.length; attempt++) {
+    const idx = (serperCursor + attempt) % keys.length;
+    const key = keys[idx];
+    if (!serperKeyAvailable(state, key)) continue;
+
+    let res;
+    try {
+      res = await fetch(serperUrl(), {
+        method: 'POST',
+        headers: { 'X-API-KEY': key, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+      });
+    } catch (err) {
+      const why =
+        err.name === 'TimeoutError'
+          ? `quá ${Math.round(REQUEST_TIMEOUT_MS / 1000)}s không phản hồi`
+          : `không kết nối được (${err.cause?.code || err.cause?.message || err.message})`;
+      throw new Error(`Serper ${why}`);
+    }
+
+    if (res.ok) {
+      serperCursor = idx;
+      if (state[serperKeyId(key)]) clearSerperKey(key);
+      const data = await res.json();
+      return (data.organic || [])
+        .filter((item) => /^https?:\/\/[a-z0-9.-]+\.[a-z]{2,}/i.test(String(item.link || '')))
+        .map((item) => ({
+          title: item.title || '',
+          url: item.link || '',
+          snippet: item.snippet || '',
+          date: item.date || null
+        }));
+    }
+
+    let msg = '';
+    try {
+      const data = await res.json();
+      msg = data?.message || data?.error || JSON.stringify(data);
+    } catch (_) {
+      msg = `HTTP ${res.status}`;
+    }
+    const kind = classifySerperError(res.status, msg);
+    if (!kind) {
+      // 400 / 5xx: the request or Serper itself, another key would not help
+      const err = new Error(`Serper ${res.status}: ${String(msg).slice(0, 140)}`);
+      err.status = res.status;
+      throw err;
+    }
+    if (kind !== 'rate') parkSerperKey(key, kind, msg);
+    lastStatus = res.status;
+    failures.push(`${serperKeyTag(key)} ${kind}: ${String(msg).slice(0, 80)}`);
+  }
+
+  const err = new Error(
+    `Serper ${lastStatus}: không còn key dùng được (${failures.join(' | ') || `cả ${keys.length} key đang tạm khoá, thử lại sau`})`
+  );
+  err.status = lastStatus;
+  throw err;
 }
 
 /* ------------------------------------------------------------------ */
@@ -767,15 +1001,17 @@ async function callDdgs(query, { freshness = 'month', num = 25, page = 1 } = {})
 
 /* ------------------------------------------------------------------ */
 /* Provider routing                                                     */
-/* SEARCH_PROVIDER = auto | searxng | ddgs | brave | apify              */
+/* SEARCH_PROVIDER = auto | searxng | ddgs | serper | brave | apify     */
 /* auto: SearXNG first, then DDGS (free; skip with DDGS_ENABLED=false), */
-/*       then each provider in SEARCH_FALLBACK_ORDER (default           */
-/*       "apify,brave") while results < BRAVE_FALLBACK_MIN_RESULTS.     */
-/*       Listing "ddgs" in SEARCH_FALLBACK_ORDER sets its position.     */
+/*       then Serper (when SERPER_API_KEY is set), then each provider   */
+/*       in SEARCH_FALLBACK_ORDER (default "apify,brave"), while        */
+/*       results < BRAVE_FALLBACK_MIN_RESULTS. Listing "ddgs" or        */
+/*       "serper" in SEARCH_FALLBACK_ORDER sets its position instead.   */
 /* ------------------------------------------------------------------ */
 const PROVIDERS = {
   searxng: { enabled: () => true, call: (q, o) => throttles.searxng(() => callSearXNG(q, o)) },
   ddgs: { enabled: () => ddgsEnabled(), call: (q, o) => throttles.ddgs(() => callDdgs(q, o)) },
+  serper: { enabled: () => serperKeys().length > 0, call: (q, o) => callSerper(q, o) },
   apify: { enabled: () => readApifyKeys().length > 0, call: (q, o) => callApify(q, o) },
   brave: { enabled: () => Boolean(braveKey()), call: (q, o) => callBrave(q, o) }
 };
@@ -789,7 +1025,46 @@ function providerChain() {
     .filter((p) => PROVIDERS[p] && p !== 'searxng');
   // DDGS is free, so it goes before the paid providers unless SEARCH_FALLBACK_ORDER places it
   const free = ddgsEnabled() && !order.includes('ddgs') ? ['ddgs'] : [];
-  return ['searxng', ...free, ...new Set(order)];
+  // Serper (Google, cheap per query) comes before Apify/Brave unless SEARCH_FALLBACK_ORDER places it
+  const serper = serperKeys().length && !order.includes('serper') ? ['serper'] : [];
+  return ['searxng', ...free, ...serper, ...new Set(order)];
+}
+
+/** Provider setup for GET /api/cv/providers — never includes keys. */
+function getProvidersInfo() {
+  const status = getProviderStatus();
+  const chain = providerChain();
+  return {
+    mode: searchProvider(),
+    chain: chain.filter((n) => PROVIDERS[n] && PROVIDERS[n].enabled()),
+    chain_label: providerChainLabel(),
+    fallback_min_results: fallbackMinResults(),
+    providers: Object.fromEntries(
+      Object.keys(PROVIDER_LABELS).map((name) => [
+        name,
+        { label: PROVIDER_LABELS[name], enabled: Boolean(PROVIDERS[name] && PROVIDERS[name].enabled()), in_chain: chain.includes(name), ...status[name] }
+      ])
+    ),
+    usage: {
+      serper: getSerperUsage(),
+      brave: getBraveUsage(),
+      apify: getApifyStatus()
+    },
+    anti_blocking: {
+      concurrency: scrapeConcurrency(),
+      delay_ms: [delayMinMs(), delayMaxMs()],
+      block_cooldown_min: Math.round(blockCooldownMs() / 60000),
+      cache_ttl_hours: Math.round((CACHE_TTL_MS / 3600000) * 10) / 10
+    }
+  };
+}
+
+/** Human-readable provider chain for logs: "Serper", or "SearXNG → DDGS → Serper" in auto mode. */
+function providerChainLabel() {
+  return providerChain()
+    .filter((name) => PROVIDERS[name] && PROVIDERS[name].enabled())
+    .map((name) => PROVIDER_LABELS[name] || name)
+    .join(' → ') || PROVIDER_LABELS[searchProvider()] || searchProvider();
 }
 
 async function searchWithProviders(query, { freshness, num, page }) {
@@ -813,7 +1088,7 @@ async function searchWithProviders(query, { freshness, num, page }) {
       continue;
     }
     try {
-      const items = await provider.call(query, { freshness, num, page });
+      const items = await resolveRedirects(await provider.call(query, { freshness, num, page }));
       recordSuccess(name);
       used.push(name);
       for (const item of items) {
@@ -848,7 +1123,7 @@ async function executeXraySearch({
 }) {
   const uniquePlatforms = [...new Set(platforms.filter(Boolean))];
   const queriesUsed = {};
-  const providerStats = { searxng: 0, ddgs: 0, apify: 0, brave: 0 };
+  const providerStats = { searxng: 0, ddgs: 0, serper: 0, apify: 0, brave: 0 };
   const warnings = [];
   let cachedCount = 0;
 
@@ -911,6 +1186,7 @@ async function executeXraySearch({
     providers: providerStats,
     warnings: [...new Set(warnings)],
     brave_usage: getBraveUsage(),
+    serper_usage: getSerperUsage(),
     apify_keys: getApifyStatus(),
     too_old: tooOld,
     items: allRaw
@@ -918,8 +1194,14 @@ async function executeXraySearch({
 }
 
 module.exports = {
+  getProvidersInfo,
+  isGoogleRedirect,
+  normalizeUrlForDedup,
+  resolveRedirects,
   getProviderStatus,
+  providerChainLabel,
   getBraveUsage,
+  getSerperUsage,
   getApifyStatus,
   SUPPORTED_PLATFORMS,
   FRESHNESS_MAP,

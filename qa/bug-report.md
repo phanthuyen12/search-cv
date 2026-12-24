@@ -16,6 +16,7 @@ Số dòng trích dẫn theo commit gốc `76e53db` (trước khi vá).
 | BUG-009 | Low | P3 | PATCHED_UNVERIFIED | UI báo sai "API đang mở tự do" |
 | BUG-010 | Medium | P1 | FIXED_VERIFIED (server) / PATCHED_UNVERIFIED (UI) | Tìm kiếm ra 0 kết quả mà không cho biết lý do; lỗi SearXNG chỉ hiện "fetch failed" |
 | BUG-011 | High | P1 | FIXED_VERIFIED | API search giữ rác (JD, slide, ebook, bài báo, quảng cáo, repo tài liệu, khớp từ khoá bừa) và loại oan CV ngoài ngành IT |
+| BUG-012 | High | P1 | FIXED_VERIFIED | Tìm PDF qua Serper ra 0 kết quả dù Google có CV: link google.com/goto bị loại "sai nguồn" và bị gộp làm một; khớp từ khoá quá chặt; CV đứng tên bị loại |
 
 ---
 
@@ -145,6 +146,25 @@ Số dòng trích dẫn theo commit gốc `76e53db` (trước khi vá).
   - `ORG_TITLE_RX` áp dụng thêm cho `linkedin_profile`, thêm agency/studio/consulting/services; `sanitizeName` loại chức danh ngoài IT và từ chỉ tài liệu.
 - **Thay đổi hành vi**: lọc chặt hơn → một số lượt tìm sẽ ra ít kết quả hơn. Từ khoá nhiều chữ ("Digital Marketing") không còn giữ kết quả chỉ có một chữ ("Brand Marketing"). Hai trường mới chỉ được thêm vào phản hồi.
 - **Regression**: TC-JUNK-001..010 đều FAIL trên `analyzer.js` gốc (TC-JUNK-007 chỉ vì thiếu trường mới), PASS sau sửa; TC-SEARCH-019..020 PASS; toàn bộ suite 112 pass / 0 fail / 1 skip. Probe 12 ứng viên thật tổng hợp: chỉ ca "thiếu 1 chữ của từ khoá" bị loại (đúng thiết kế).
+
+## BUG-012 — Tìm PDF qua Serper ra 0 kết quả dù Google có CV
+
+- **Nguồn**: người dùng (2026-12-24): truy vấn `("PHP Developer" OR "Backend Developer") "Laravel" filetype:pdf "Vietnam"` trên Google ra nhiều PDF, Hub ra 0.
+- **Case**: TC-SERPER-007..009, TC-JUNK-009 (cập nhật), TC-JUNK-011 · High / P1
+- **Tái hiện (dữ liệu thật, 1 truy vấn Serper)**: 10 kết quả, ≥ 8 là CV thật; trước sửa **10/10 bị loại**: 9 `wrong_source`, 1 `no_keyword`.
+- **Nguyên nhân**:
+  1. Google (qua Serper) trả 7–9/10 link dạng `https://www.google.com/goto?url=<token>` thay vì link file → `matchesPlatformUrl('pdf')` đòi đuôi `.pdf` → loại "sai nguồn".
+  2. Ba chỗ chống trùng (`src/server.js` ×2, `src/store.js`) cắt phần `?…` của URL → mọi link goto thành `google.com/goto`, chỉ còn 1 kết quả, và khi "Tự lưu DB" các CV khác nhau bị gộp thành một bản ghi.
+  3. BUG-011 bắt snippet (~150 ký tự) chứa **mọi** chữ của từ khoá → CV "Fullstack Developer … Laravel" bị loại vì snippet không có "PHP" (Google đã khớp trên toàn file).
+  4. PDF đứng tên người ("HUU HA DOAN") nhưng snippet không có mục CV/liên hệ/chức danh IT → `not_cv`, dù truy vấn đã bắt buộc chữ "CV"/"Resume".
+- **Bản vá**:
+  - `src/xray.js`: `resolveRedirects` hỏi Google một lần (`redirect: 'manual'`, 5 s, cache 2000 link) để lấy link thật từ 302; không được (Google trả trang trung gian cần JS) thì giữ link goto (mở bằng trình duyệt vẫn tới file). Tắt bằng `GOOGLE_REDIRECT_RESOLVE=false`. `normalizeUrlForDedup` giữ nguyên link goto (token là định danh).
+  - `src/server.js`: link goto chấp nhận cho nguồn `pdf`/`gdrive` (truy vấn đã có `filetype:pdf` / `site:drive.google.com`); dùng chung `normalizeUrlForDedup`. `src/store.js`: cùng quy tắc khi lưu kho.
+  - `src/verifier.js`: không chấm trang trung gian của Google (`unverified`, giữ lại).
+  - `src/analyzer.js`: khớp từ khoá khi có **1 chữ đặc trưng** của một vế OR (chữ chung như developer/engineer/senior không đủ; vẫn khớp nguyên từ, Java ≠ JavaScript); PDF đứng tên người là CV trừ khi có dấu hiệu JD (khi đó cần liên hệ); tên dạng camelCase ("TopDev", "VietnamITMarketR") không phải người.
+- **Thay đổi hành vi so với BUG-011**: từ khoá nhiều chữ không còn đòi đủ mọi chữ ("Digital Marketing" giữ cả "Brand Marketing"); đổi lại, khớp mỗi chữ chung ("Developer") không tính.
+- **Regression**: chạy lại đúng truy vấn qua app (server tạm cổng 3199, Serper thật): **10/10 kết quả được giữ** (4 link PDF thật `ok_file`, 6 link goto `unverified`), 0 lỗi. Suite 132 pass / 0 fail / 1 skip.
+- **Còn lại**: link goto không giải được không chống trùng được giữa các lần tìm (token đổi mỗi lần) → "Chỉ người mới" có thể không nhận ra người đã lưu từ link goto lần trước.
 
 ---
 
