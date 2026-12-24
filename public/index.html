@@ -40,6 +40,7 @@
 
       <nav class="nav">
         <button class="nav-btn active" data-tab="search">Tìm kiếm CV</button>
+        <button class="nav-btn" data-tab="jobs">Quét Google (Worker)</button>
         <button class="nav-btn" data-tab="saved">Kho CV đã lưu</button>
         <button class="nav-btn" data-tab="ckeys">API Keys đối tác</button>
       </nav>
@@ -190,6 +191,90 @@
         </div>
       </section>
 
+      <!-- TAB 4: CHROME WORKER JOBS -->
+      <section class="tab-pane" id="tab-jobs">
+        <div class="page-header">
+          <div>
+            <h1>Quét Google thật (Chrome Worker)</h1>
+            <div class="page-sub">Gửi lệnh trực tiếp tới Chrome Extension Worker đang chạy trên VPS (hoặc máy cá nhân) để quét Google PDF sạch.</div>
+          </div>
+          <button id="btn-refresh-jobs" class="btn btn-ghost">Làm mới</button>
+        </div>
+
+        <div class="card">
+          <div class="search-primary-row">
+            <input type="text" id="jb-role" class="inp" value="PHP Developer, Backend Developer" placeholder="Vị trí / Ngành nghề (vd: PHP Developer, Backend Developer)" />
+            <input type="text" id="jb-skill" class="inp" value="Laravel" placeholder="Kỹ năng bắt buộc (vd: Laravel, React)" />
+            <input type="text" id="jb-loc" class="inp" value="Vietnam" placeholder="Khu vực (Vietnam, Ho Chi Minh...)" />
+            <button id="btn-create-job" class="btn btn-primary">Gửi lệnh quét</button>
+          </div>
+          <div class="search-filters-row" style="grid-template-columns:repeat(4, minmax(0, 1fr));">
+            <select id="jb-type" class="inp">
+              <option value="pdf" selected>File CV PDF (Khuyên dùng)</option>
+              <option value="gdrive">File CV Google Drive</option>
+              <option value="linkedin">Hồ sơ LinkedIn</option>
+              <option value="github">Hồ sơ GitHub</option>
+            </select>
+            <select id="jb-time" class="inp">
+              <option value="" selected>Mọi thời điểm</option>
+              <option value="qdr:d">24 giờ qua</option>
+              <option value="qdr:w">7 ngày qua</option>
+              <option value="qdr:m">30 ngày qua</option>
+              <option value="qdr:m3">3 tháng qua</option>
+              <option value="qdr:y">1 năm qua</option>
+            </select>
+            <select id="jb-level" class="inp">
+              <option value="">Tất cả cấp bậc</option>
+              <option value="intern">Intern / Thực tập</option>
+              <option value="fresher">Fresher</option>
+              <option value="junior">Junior</option>
+              <option value="middle">Middle</option>
+              <option value="senior">Senior</option>
+              <option value="lead">Lead / Manager</option>
+            </select>
+            <input type="number" id="jb-limit" class="inp" value="20" min="1" placeholder="Số CV cần tìm" />
+          </div>
+        </div>
+
+        <div class="card table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th style="width:125px;">Trạng thái</th>
+                <th>Câu truy vấn / Tiến trình</th>
+                <th style="width:110px;">Kết quả</th>
+                <th style="width:140px;">Cập nhật</th>
+                <th style="width:145px;">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="jobs-tbody">
+              <tr><td colspan="5" class="empty">Chưa có lệnh quét nào.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div id="job-detail-card" class="card" style="display:none;">
+          <div class="row-gap" style="justify-content:space-between;margin-bottom:10px;">
+            <b id="jd-title">Chi tiết Job</b>
+            <button id="btn-close-job-detail" class="btn btn-ghost">Đóng</button>
+          </div>
+          <pre id="jd-logs" class="code-box" style="max-height:130px;overflow-y:auto;margin-bottom:12px;white-space:pre-wrap;"></pre>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th style="width:95px;">Nguồn</th>
+                  <th>Ứng viên &amp; Link CV</th>
+                  <th style="width:190px;">Email / SĐT</th>
+                  <th style="width:120px;">Thời gian</th>
+                </tr>
+              </thead>
+              <tbody id="jd-results-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
       <!-- TAB 2: SAVED CVS -->
       <section class="tab-pane" id="tab-saved">
         <div class="page-header">
@@ -306,7 +391,7 @@
   <!-- TOAST CONTAINER -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=4"></script>
 </body>
 
 </html>

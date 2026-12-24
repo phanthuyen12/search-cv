@@ -150,6 +150,7 @@ document.querySelectorAll('.nav-btn[data-tab]').forEach((btn) => {
     document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
     if (btn.dataset.tab === 'ckeys') loadClientKeys();
     if (btn.dataset.tab === 'saved') loadSaved();
+    if (btn.dataset.tab === 'jobs') loadJobs();
   });
 });
 
@@ -783,6 +784,123 @@ document.getElementById('dm-fetch-btn').addEventListener('click', async () => {
 });
 
 loadHealth();
+
+// ==================== CHROME WORKER JOBS TAB ====================
+let jobsPollTimer = null;
+let viewingJobId = null;
+
+async function loadJobs() {
+  const tbody = document.getElementById('jobs-tbody');
+  if (!tbody) return;
+  try {
+    const data = await api('/api/jobs?limit=30');
+    const jobs = data.jobs || [];
+    if (jobs.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">Chưa có lệnh quét nào. Điền tiêu chí ở trên rồi bấm <b>Gửi lệnh quét</b>.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = jobs
+      .map(
+        (j) => `
+      <tr>
+        <td><span class="pill ${j.status === 'done' || j.status === 'running' ? 'pill-ok' : 'pill-err'}">${esc(j.status)}</span></td>
+        <td>
+          <div class="mono" style="font-size:11.5px;word-break:break-word;">${esc(j.query)}</div>
+          <div class="sub-meta">Trang: ${j.currentPage || 0}${j.logs?.length ? ` · ${esc(j.logs[j.logs.length - 1])}` : ''}</div>
+        </td>
+        <td><b>${j.totalFound || 0}</b> / ${j.targetLimit}</td>
+        <td class="sub-meta">${j.updatedAt ? new Date(j.updatedAt).toLocaleString('vi-VN') : '—'}</td>
+        <td>
+          <div class="row-gap" style="gap:6px;">
+            <button class="btn btn-ghost" onclick="viewJobDetail('${esc(j.id)}')">Xem CV</button>
+            ${j.status === 'queued' || j.status === 'running' || j.status === 'paused_captcha' ? `<button class="btn btn-danger" onclick="stopWorkerJob('${esc(j.id)}')">Dừng</button>` : ''}
+          </div>
+        </td>
+      </tr>
+    `
+      )
+      .join('');
+
+    if (viewingJobId) viewJobDetail(viewingJobId, true);
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty">Lỗi: ${esc(err.message)}</td></tr>`;
+  }
+}
+
+window.viewJobDetail = async (id, silent = false) => {
+  viewingJobId = id;
+  try {
+    const data = await api(`/api/jobs/${id}`);
+    const j = data.job;
+    document.getElementById('job-detail-card').style.display = 'block';
+    document.getElementById('jd-title').textContent = `Job #${j.id.slice(0, 8)} · ${j.status} · ${j.totalFound}/${j.targetLimit} CV`;
+    document.getElementById('jd-logs').textContent = (j.logs || []).join('\n');
+    const tb = document.getElementById('jd-results-tbody');
+    if (!j.results || j.results.length === 0) {
+      tb.innerHTML = '<tr><td colspan="4" class="empty">Chưa có CV nào được trả về cho job này.</td></tr>';
+    } else {
+      tb.innerHTML = j.results
+        .map(
+          (c) => `
+        <tr>
+          <td><span class="plat-pill">${esc(c.platform || 'pdf')}</span></td>
+          <td>
+            ${c.candidate_name ? `<div class="cand-name">${esc(c.candidate_name)}</div>` : ''}
+            <a class="cand-link" href="${safeUrl(c.url)}" target="_blank">${esc(c.title || c.url)}</a>
+            <div class="snippet">${esc(c.snippet)}</div>
+          </td>
+          <td>${renderContactsCell(c.contacts)}</td>
+          <td class="sub-meta">${esc(c.posted_at || '—')}</td>
+        </tr>
+      `
+        )
+        .join('');
+    }
+  } catch (err) {
+    if (!silent) toast(`Lỗi tải chi tiết job: ${err.message}`);
+  }
+};
+
+window.stopWorkerJob = async (id) => {
+  await api(`/api/jobs/${id}/stop`, { method: 'POST' });
+  toast('Đã gửi lệnh dừng job');
+  loadJobs();
+};
+
+document.getElementById('btn-create-job')?.addEventListener('click', async () => {
+  const role = document.getElementById('jb-role').value.trim();
+  if (!role) return toast('Vui lòng nhập Vị trí / Ngành nghề');
+  try {
+    const res = await api('/api/jobs', {
+      method: 'POST',
+      body: JSON.stringify({
+        role,
+        skills: document.getElementById('jb-skill').value.trim(),
+        location: document.getElementById('jb-loc').value.trim(),
+        type: document.getElementById('jb-type').value,
+        timeRange: document.getElementById('jb-time').value,
+        level: document.getElementById('jb-level').value,
+        limit: parseInt(document.getElementById('jb-limit').value || '20', 10)
+      })
+    });
+    toast('Đã gửi lệnh cho Chrome Worker!');
+    viewingJobId = res.job.id;
+    loadJobs();
+  } catch (err) {
+    toast(`Lỗi: ${err.message}`);
+  }
+});
+
+document.getElementById('btn-refresh-jobs')?.addEventListener('click', loadJobs);
+document.getElementById('btn-close-job-detail')?.addEventListener('click', () => {
+  viewingJobId = null;
+  document.getElementById('job-detail-card').style.display = 'none';
+});
+
+setInterval(() => {
+  const jobsPane = document.getElementById('tab-jobs');
+  if (jobsPane && jobsPane.classList.contains('active')) loadJobs();
+}, 4000);
 
 document.getElementById('btn-logout')?.addEventListener('click', async () => {
   await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
