@@ -1,0 +1,27 @@
+[
+  {
+    "id": "4bbf5e0f-3deb-4585-a1dd-7c1dc69827b8",
+    "status": "done",
+    "query": "(\"PHP Developer\" OR \"Backend Developer\") \"Laravel\" (\"CV\" OR \"Resume\" OR \"Curriculum Vitae\") filetype:pdf -\"khóa luận\" -\"luận văn\" -\"company profile\" -\"credentials\" -\"hồ sơ năng lực\" \"Vietnam\"",
+    "timeRange": "",
+    "targetLimit": 20,
+    "delaySec": 5,
+    "currentPage": 1,
+    "totalFound": 1,
+    "workerId": "ubuntu-chrome-test",
+    "results": [
+      {
+        "title": "Nguyen Van A - Laravel CV",
+        "url": "https://example.com/cv.pdf",
+        "platform": "pdf"
+      }
+    ],
+    "logs": [
+      "[03:35:40] Job đã vào hàng đợi: (\"PHP Developer\" OR \"Backend Developer\") \"Laravel\" (\"CV\" OR \"Resume\" OR \"Curriculum Vitae\") filetype:pdf -\"khóa luận\" -\"luận văn\" -\"company profile\" -\"credentials\" -\"hồ sơ năng lực\" \"Vietnam\"",
+      "[03:35:40] Worker (ubuntu-chrome-test) đã nhận job",
+      "[03:35:40] Trang 1 xong: +1 CV"
+    ],
+    "createdAt": "2026-12-24T03:35:40.254Z",
+    "updatedAt": "2026-12-24T03:35:40.270Z"
+  }
+]

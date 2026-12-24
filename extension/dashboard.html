@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CV Finder Admin — Tuyển dụng thông minh</title>
+  <link rel="stylesheet" href="dashboard.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">CV</div>
+        <div>
+          <div class="brand-name">CV Finder Admin</div>
+          <div class="brand-sub">Trợ lý tìm hồ sơ ứng viên</div>
+        </div>
+      </div>
+
+      <div class="status-box">
+        <div class="status-row">
+          <span>Trạng thái</span>
+          <span id="status-badge" class="badge">Sẵn sàng</span>
+        </div>
+        <div class="status-row">
+          <span>Trang đang quét</span>
+          <b id="sb-page">0</b>
+        </div>
+        <div class="status-row">
+          <span>Đã lưu Server</span>
+          <b id="sb-pushed">0</b>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="scan">
+          <span>Tìm kiếm ứng viên</span>
+        </button>
+        <button class="nav-btn" data-tab="collected">
+          <span>Danh sách CV đã tìm</span>
+          <span id="nav-count" class="nav-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="settings">
+          <span>Cài đặt kết nối</span>
+        </button>
+      </nav>
+
+      <div class="nav-footer">
+        <a id="link-hub" class="nav-btn" href="http://localhost:3099" target="_blank"><span>Mở Web Hub</span><span>↗</span></a>
+        <a id="link-swagger" class="nav-btn" href="http://localhost:3099/api-docs" target="_blank"><span>Tài liệu API</span><span>↗</span></a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- TAB 1: RECRUITER SEARCH -->
+      <section class="tab-pane active" id="tab-scan">
+        <div class="page-header">
+          <div>
+            <h1>Tìm kiếm hồ sơ ứng viên</h1>
+            <div class="page-sub">Chọn ngành nghề và tiêu chí tuyển dụng — hệ thống tự động tìm CV phù hợp và đồng bộ về kho quản lý.</div>
+          </div>
+          <div class="row-gap">
+            <button id="btn-sync-top" class="btn btn-ghost">Đồng bộ Server</button>
+            <button id="btn-csv-top" class="btn btn-ghost">Xuất Excel (CSV)</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Hồ sơ đã tìm được</div>
+            <div class="kpi-val"><span id="kpi-collected">0</span> / <span id="kpi-target">50</span></div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">File CV PDF</div>
+            <div class="kpi-val" id="kpi-pdf">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Có Email / SĐT</div>
+            <div class="kpi-val" id="kpi-contact">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Đã lưu về Server</div>
+            <div class="kpi-val" id="kpi-pushed">0</div>
+          </div>
+        </div>
+
+        <div id="captcha-alert" class="alert" style="display:none;">
+          <div>Google đang yêu cầu xác nhận bạn là người dùng thật trên tab tìm kiếm. Vui lòng xác nhận trên tab đó rồi bấm <b>Tiếp tục tìm</b>.</div>
+          <button id="btn-resume-banner" class="btn btn-primary">Tiếp tục tìm</button>
+        </div>
+
+        <!-- USER-FRIENDLY CRITERIA FORM -->
+        <div class="card">
+          <div class="section-title">Gợi ý nhanh theo ngành nghề</div>
+          <div class="presets">
+            <button class="chip" data-role="PHP Developer, Backend Developer" data-skill="Laravel" data-loc="Vietnam" data-type="pdf">Backend PHP / Laravel</button>
+            <button class="chip" data-role="Frontend Developer, React Developer" data-skill="React, TypeScript" data-loc="Vietnam" data-type="pdf">Frontend React / TS</button>
+            <button class="chip" data-role="Java Developer, Backend Developer" data-skill="Spring Boot" data-loc="Vietnam" data-type="pdf">Java Spring Boot</button>
+            <button class="chip" data-role="Node.js Developer, Fullstack Developer" data-skill="Node.js" data-loc="Vietnam" data-type="pdf">Node.js / Fullstack</button>
+            <button class="chip" data-role="Digital Marketing, Performance Marketing" data-skill="Facebook Ads, SEO" data-loc="Vietnam" data-type="pdf">Digital Marketing</button>
+            <button class="chip" data-role="Sales Executive, Business Development" data-skill="B2B" data-loc="Vietnam" data-type="pdf">Sales / Kinh doanh</button>
+            <button class="chip" data-role="UI/UX Designer, Product Designer" data-skill="Figma" data-loc="Vietnam" data-type="pdf">UI/UX Designer</button>
+            <button class="chip" data-role="Kế toán tổng hợp, Accountant" data-skill="MISA" data-loc="Vietnam" data-type="pdf">Kế toán</button>
+          </div>
+
+          <div class="form-grid-3">
+            <div class="field">
+              <label class="field-lbl" for="f-role">Vị trí / Ngành nghề tuyển dụng *</label>
+              <input id="f-role" type="text" class="inp" value="PHP Developer, Backend Developer" placeholder="vd: PHP Developer, Backend Developer (cách nhau dấu phẩy)" />
+            </div>
+            <div class="field">
+              <label class="field-lbl" for="f-skill">Kỹ năng / Tiêu chí chuyên môn</label>
+              <input id="f-skill" type="text" class="inp" value="Laravel" placeholder="vd: Laravel, MySQL, REST API" />
+            </div>
+            <div class="field">
+              <label class="field-lbl" for="f-loc">Khu vực làm việc</label>
+              <input id="f-loc" type="text" class="inp" list="loc-suggestions" value="Vietnam" placeholder="vd: Vietnam, Ho Chi Minh, Ha Noi" />
+              <datalist id="loc-suggestions">
+                <option value="Vietnam">
+                <option value="Ho Chi Minh">
+                <option value="Ha Noi">
+                <option value="Da Nang">
+                <option value="Remote">
+              </datalist>
+            </div>
+          </div>
+
+          <div class="form-grid-4" style="margin-top:12px;">
+            <div class="field">
+              <label class="field-lbl" for="f-type">Loại hồ sơ muốn tìm</label>
+              <select id="f-type" class="inp">
+                <option value="pdf" selected>File CV PDF trực tiếp (Khuyên dùng)</option>
+                <option value="gdrive">File CV trên Google Drive</option>
+                <option value="linkedin">Hồ sơ LinkedIn</option>
+                <option value="github">Hồ sơ GitHub</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-lbl" for="f-level">Cấp bậc ứng viên</label>
+              <select id="f-level" class="inp">
+                <option value="" selected>Tất cả cấp bậc</option>
+                <option value="intern">Thực tập / Intern</option>
+                <option value="fresher">Fresher (Mới ra trường)</option>
+                <option value="junior">Junior (1-2 năm)</option>
+                <option value="middle">Middle (2-4 năm)</option>
+                <option value="senior">Senior (4+ năm)</option>
+                <option value="lead">Trưởng nhóm / Manager</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-lbl" for="f-time">Thời gian đăng / cập nhật</label>
+              <select id="f-time" class="inp">
+                <option value="" selected>Mọi thời điểm</option>
+                <option value="qdr:d">24 giờ qua</option>
+                <option value="qdr:w">7 ngày qua</option>
+                <option value="qdr:m">30 ngày qua</option>
+                <option value="qdr:m3">3 tháng qua</option>
+                <option value="qdr:y">1 năm qua</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-lbl" for="limit-input">Số lượng CV cần tìm</label>
+              <input id="limit-input" type="number" class="inp" value="50" min="1" />
+            </div>
+          </div>
+
+          <div class="form-grid-3" style="margin-top:10px;">
+            <div class="field">
+              <label class="field-lbl" for="f-exclude">Loại trừ từ khóa (tùy chọn)</label>
+              <input id="f-exclude" type="text" class="inp" placeholder="vd: intern, freelance" />
+            </div>
+            <div class="field">
+              <label class="field-lbl" for="delay-input">Tốc độ quét</label>
+              <select id="delay-input" class="inp">
+                <option value="5" selected>An toàn (5s/trang)</option>
+                <option value="4">Nhanh (4s/trang)</option>
+                <option value="8">Chậm, ít CAPTCHA (8s/trang)</option>
+              </select>
+            </div>
+            <div class="field" style="justify-content:flex-end;">
+              <button id="btn-toggle-adv" class="btn btn-ghost" style="height:36px;">Nâng cao: Xem câu truy vấn</button>
+            </div>
+          </div>
+
+          <div class="controls-bar">
+            <div class="row-gap">
+              <span style="font-size:12px;color:var(--text-dim);">Hệ thống tự động kiểm tra ngày cập nhật thật (Last-Modified) của file PDF nếu Google ẩn ngày.</span>
+            </div>
+            <div class="row-gap">
+              <button id="btn-start" class="btn btn-primary" style="padding:9px 20px;">Tìm hồ sơ ngay</button>
+              <button id="btn-resume" class="btn btn-primary" style="display:none;padding:9px 20px;">Tiếp tục tìm</button>
+              <button id="btn-stop" class="btn btn-danger" style="display:none;padding:9px 18px;">Dừng lại</button>
+            </div>
+          </div>
+
+          <!-- COLLAPSIBLE ADVANCED RAW QUERY (HIDDEN BY DEFAULT) -->
+          <div id="adv-box" style="display:none;margin-top:12px;padding-top:12px;border-top:1px dashed var(--border-strong);">
+            <div class="row-gap" style="justify-content:space-between;margin-bottom:6px;">
+              <label class="field-lbl" for="q-input" style="margin:0;">Câu truy vấn tự động tạo (có thể sửa tay nếu muốn)</label>
+              <label class="num-pill" style="cursor:pointer;">
+                <input type="checkbox" id="chk-custom-q" /> Dùng câu tự chỉnh tay
+              </label>
+            </div>
+            <textarea id="q-input" class="inp" rows="2"></textarea>
+          </div>
+
+          <div class="progress-track">
+            <div id="progress-fill" class="progress-fill"></div>
+          </div>
+        </div>
+
+        <div class="log-panel">
+          <div class="log-hdr">
+            <span>Tiến trình tìm kiếm</span>
+            <button id="btn-clear-logs" class="btn btn-ghost" style="padding:3px 8px;font-size:11.5px;">Xóa nhật ký</button>
+          </div>
+          <div id="log-list" class="log-list">Chưa có hoạt động nào.</div>
+        </div>
+
+        <div class="card table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th style="width:44px;">#</th>
+                <th style="width:120px;">Loại / Cấp bậc</th>
+                <th>Ứng viên &amp; Mô tả sạch</th>
+                <th style="width:205px;">Email / SĐT</th>
+                <th style="width:125px;">Thời gian</th>
+                <th style="width:155px;">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="live-tbody">
+              <tr><td colspan="6" class="empty">Chọn ngành nghề &amp; tiêu chí ở trên rồi bấm <b>Tìm hồ sơ ngay</b>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 2: COLLECTED CV MANAGER -->
+      <section class="tab-pane" id="tab-collected">
+        <div class="page-header">
+          <div>
+            <h1>Danh sách CV đã tìm được</h1>
+            <div class="page-sub">Lọc nhanh theo từ khóa, mở xem trực tiếp file PDF, đẩy lên Server hoặc tải Excel CSV.</div>
+          </div>
+          <div class="row-gap">
+            <button id="btn-sync-all" class="btn btn-primary">Đẩy toàn bộ lên Server</button>
+            <button id="btn-csv-tab" class="btn btn-ghost">Xuất Excel (CSV)</button>
+            <button id="btn-clear-all" class="btn btn-danger">Xóa danh sách</button>
+          </div>
+        </div>
+
+        <div class="card row-gap">
+          <input id="f-q" type="text" class="inp" style="flex:1;min-width:240px;" placeholder="Tìm theo tên ứng viên, kỹ năng, email, SĐT, link..." />
+          <select id="f-plat" class="inp" style="max-width:190px;">
+            <option value="">Tất cả loại hồ sơ</option>
+            <option value="pdf">File PDF CV</option>
+            <option value="gdrive">Google Drive</option>
+            <option value="linkedin_profile">Hồ sơ LinkedIn</option>
+            <option value="github">Hồ sơ GitHub</option>
+            <option value="web">Web khác</option>
+          </select>
+          <label class="num-pill" style="cursor:pointer;">
+            <input type="checkbox" id="f-has-contact" /> Chỉ có Email/SĐT
+          </label>
+        </div>
+
+        <div class="card table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th style="width:44px;">#</th>
+                <th style="width:120px;">Loại / Cấp bậc</th>
+                <th>Ứng viên &amp; Link CV</th>
+                <th style="width:205px;">Email / SĐT</th>
+                <th style="width:125px;">Thời gian</th>
+                <th style="width:175px;">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="collected-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 3: SERVER SETTINGS -->
+      <section class="tab-pane" id="tab-settings">
+        <div class="page-header">
+          <div>
+            <h1>Cài đặt kết nối Server</h1>
+            <div class="page-sub">Cấu hình địa chỉ máy chủ nội bộ (<code>http://localhost:3099</code>) hoặc domain VPS đã deploy để đồng bộ kho CV chung.</div>
+          </div>
+        </div>
+
+        <div class="card" style="max-width:640px;">
+          <div class="section-title">Thông tin máy chủ Backend</div>
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <div class="field">
+              <label class="field-lbl" for="api-url">Địa chỉ Server (URL)</label>
+              <input id="api-url" type="text" class="inp" value="http://localhost:3099" placeholder="https://api.yourdomain.com" />
+            </div>
+            <div class="field">
+              <label class="field-lbl" for="api-key">Mã bảo mật (x-api-key)</label>
+              <input id="api-key" type="text" class="inp" placeholder="Để trống nếu máy chủ chưa bật xác thực" />
+            </div>
+            <label class="num-pill" style="cursor:pointer;margin-top:4px;color:var(--text);">
+              <input type="checkbox" id="chk-worker-mode" />
+              <b>Bật chế độ Server Worker</b> (Tự động nhận lệnh tìm CV từ Public API <code>POST /api/jobs</code> mỗi 5 giây)
+            </label>
+            <div class="row-gap" style="margin-top:4px;">
+              <button id="btn-save-settings" class="btn btn-primary">Lưu cài đặt</button>
+              <button id="btn-test-server" class="btn btn-ghost">Kiểm tra kết nối</button>
+            </div>
+            <div id="server-test-result" style="font-size:12.5px;color:var(--text-muted);"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="dashboard.js"></script>
+</body>
+</html>

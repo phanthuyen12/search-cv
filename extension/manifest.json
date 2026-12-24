@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "CV X-Ray Admin — Google PDF & Profile Collector",
+  "version": "1.1.0",
+  "description": "Giao diện Admin toàn màn hình tự động quét CV từ Google X-Ray (PDF, LinkedIn, GitHub, Drive) và đồng bộ về CV Search API Hub.",
+  "permissions": ["tabs", "storage", "scripting", "alarms"],
+  "host_permissions": [
+    "https://www.google.com/*",
+    "https://www.google.com.vn/*",
+    "http://localhost:*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Mở CV X-Ray Admin Dashboard"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.google.com/search*",
+        "https://www.google.com.vn/search*",
+        "https://www.google.com/sorry/*",
+        "https://www.google.com.vn/sorry/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

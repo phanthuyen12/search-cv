@@ -16,17 +16,16 @@ services:
       - SETGID
       - SETUID
 
-  # DDGS metasearch sidecar (DuckDuckGo, Brave, Mojeek, Yahoo, Startpage... via the `ddgs` library)
-  ddgs:
-    build: ./ddgs-service
-    container_name: cv-search-ddgs
+  api:
+    build: .
+    container_name: cv-search-api
     restart: unless-stopped
+    depends_on:
+      - searxng
     ports:
-      - "127.0.0.1:8899:8899"
+      - "3099:3099"
+    volumes:
+      - ./data:/app/data
     environment:
-      - DDGS_BACKENDS=duckduckgo,brave,mojeek,yahoo,startpage,bing,google,yandex
-      - DDGS_REGION=vn-vi
-      # optional: http://user:pass@host:port, socks5://..., or "tb" (Tor Browser) when the server IP gets CAPTCHA/429
-      - DDGS_PROXY=${DDGS_PROXY:-}
-    cap_drop:
-      - ALL
+      - PORT=3099
+      - SEARXNG_URL=http://searxng:8080

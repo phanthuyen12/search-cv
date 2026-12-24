@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CV X-Ray Scanner</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="hdr">
+      <div class="brand">
+        <div class="logo">CV</div>
+        <div>
+          <div class="title">CV X-Ray Scanner</div>
+          <div class="sub">Quét Google Search → Đẩy về API Hub</div>
+        </div>
+      </div>
+      <span id="status-badge" class="badge">Sẵn sàng</span>
+    </header>
+
+    <section class="card">
+      <div class="lbl">Mẫu X-Ray nhanh</div>
+      <div class="presets">
+        <button class="chip" data-q='("PHP Developer" OR "Backend Developer") "Laravel" filetype:pdf "Vietnam"'>PHP / Laravel PDF</button>
+        <button class="chip" data-q='("React" OR "Frontend Developer") "TypeScript" filetype:pdf "Vietnam"'>React / TS PDF</button>
+        <button class="chip" data-q='("Java Developer" OR "Backend") "Spring Boot" filetype:pdf "Vietnam"'>Java Spring PDF</button>
+        <button class="chip" data-q='site:drive.google.com/file/d/ ("CV" OR "Resume") "React" "Vietnam"'>Google Drive CV</button>
+      </div>
+
+      <label class="lbl" for="q-input" style="margin-top:8px;">Câu Google X-Ray Query</label>
+      <textarea id="q-input" class="inp" rows="3">("PHP Developer" OR "Backend Developer") "Laravel" filetype:pdf "Vietnam"</textarea>
+
+      <div class="grid-2" style="margin-top:8px;">
+        <div>
+          <label class="lbl" for="limit-input">Số CV muốn gom</label>
+          <input id="limit-input" type="number" class="inp" value="50" min="1" />
+        </div>
+        <div>
+          <label class="lbl" for="delay-input">Nghỉ giữa trang (giây)</label>
+          <input id="delay-input" type="number" class="inp" value="5" min="3" max="30" />
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="lbl">Kết nối Backend (Local hoặc Server đã deploy)</div>
+      <input id="api-url" type="text" class="inp" placeholder="https://api.domain.com hoặc http://localhost:3099" value="http://localhost:3099" />
+      <input id="api-key" type="text" class="inp" style="margin-top:6px;" placeholder="x-api-key (để trống nếu chưa bật khóa)" />
+    </section>
+
+    <div class="actions">
+      <button id="btn-start" class="btn btn-primary">Bắt đầu quét</button>
+      <button id="btn-resume" class="btn btn-primary" style="display:none;">Tiếp tục</button>
+      <button id="btn-stop" class="btn btn-danger" style="display:none;">Dừng</button>
+      <button id="btn-csv" class="btn btn-ghost">Xuất CSV</button>
+    </div>
+
+    <div id="captcha-alert" class="alert" style="display:none;">
+      Google đang yêu cầu xác minh trên tab tìm kiếm. Hãy tự xác nhận trực tiếp trên tab Chrome, sau đó bấm <b>Tiếp tục</b>.
+    </div>
+
+    <section class="card stats">
+      <div>Đã gom: <b id="st-collected">0</b> / <b id="st-target">50</b></div>
+      <div>Trang: <b id="st-page">0</b></div>
+      <div>Đã đẩy API: <b id="st-pushed">0</b></div>
+    </section>
+
+    <section class="log-box">
+      <div class="log-hdr">
+        <span>Nhật ký chạy</span>
+        <button id="btn-clear" class="link-btn">Xóa</button>
+      </div>
+      <div id="log-list" class="log-list"></div>
+    </section>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

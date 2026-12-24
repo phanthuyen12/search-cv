@@ -87,6 +87,7 @@ function formatReasons(reasons) {
 }
 const store = require('./store');
 const keyStore = require('./keyStore');
+const jobStore = require('./jobStore');
 const cache = require('./cache');
 const auth = require('./auth');
 const { requestLogger } = require('./requestLogger');
@@ -952,6 +953,45 @@ app.patch('/api/cv/saved/:id', requireClientApiKey, (req, res) => {
 app.delete('/api/cv/saved/:id', requireClientApiKey, (req, res) => {
   const removed = store.deleteById(req.params.id);
   res.json({ ok: removed });
+});
+
+// ==================== PUBLIC JOB QUEUE (CHROME WORKER API) ====================
+app.post('/api/jobs', requireClientApiKey, (req, res) => {
+  try {
+    const job = jobStore.createJob(req.body || {});
+    res.status(201).json({ ok: true, job });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/jobs', requireClientApiKey, (req, res) => {
+  const limit = clampInt(req.query.limit, 30, 1, 100);
+  res.json({ ok: true, jobs: jobStore.listJobs(limit) });
+});
+
+app.post('/api/jobs/claim', requireClientApiKey, (req, res) => {
+  const workerId = String(req.body?.worker_id || 'chrome-worker');
+  const job = jobStore.claimNextJob(workerId);
+  res.json({ ok: true, job });
+});
+
+app.get('/api/jobs/:id', requireClientApiKey, (req, res) => {
+  const job = jobStore.getJobById(req.params.id);
+  if (!job) return res.status(404).json({ ok: false, error: 'Không tìm thấy job' });
+  res.json({ ok: true, job });
+});
+
+app.patch('/api/jobs/:id/progress', requireClientApiKey, (req, res) => {
+  const updated = jobStore.updateJobProgress(req.params.id, req.body || {});
+  if (!updated) return res.status(404).json({ ok: false, error: 'Không tìm thấy job' });
+  res.json({ ok: true, status: updated.status, totalFound: updated.totalFound });
+});
+
+app.post('/api/jobs/:id/stop', requireClientApiKey, (req, res) => {
+  const stopped = jobStore.stopJob(req.params.id);
+  if (!stopped) return res.status(404).json({ ok: false, error: 'Không tìm thấy job' });
+  res.json({ ok: true, job: stopped });
 });
 
 // ==================== ADMIN: CACHE & CLIENT KEYS ====================
