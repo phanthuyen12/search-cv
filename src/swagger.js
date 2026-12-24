@@ -306,7 +306,9 @@ const swaggerSpec = {
     '/api/jobs': {
       post: {
         tags: ['Jobs (Chrome Worker)'],
-        summary: 'Tạo lệnh quét Google X-Ray mới (Chrome Worker trên Ubuntu sẽ tự nhận & chạy)',
+        summary: 'Tạo lệnh quét Google CV mới (dành cho đối tác / CRM / App)',
+        description:
+          'Đẩy lệnh tìm CV vào hàng đợi để **Chrome Worker trên Server** tự động quét Google Search thật, lọc rác, trích xuất Email/SĐT/Thời gian và lưu vào kho. Trả về `job.id` để poll kết quả tại `GET /api/jobs/{id}`.',
         security: [{ ApiKeyAuth: [] }],
         requestBody: {
           required: true,
@@ -315,44 +317,110 @@ const swaggerSpec = {
               schema: {
                 type: 'object',
                 properties: {
-                  role: { type: 'string', example: 'PHP Developer, Backend Developer' },
-                  skills: { type: 'string', example: 'Laravel' },
-                  location: { type: 'string', example: 'Vietnam' },
-                  type: { type: 'string', enum: ['pdf', 'gdrive', 'linkedin', 'github'], default: 'pdf' },
-                  level: { type: 'string', enum: ['', 'intern', 'fresher', 'junior', 'middle', 'senior', 'lead'] },
-                  timeRange: { type: 'string', enum: ['', 'qdr:d', 'qdr:w', 'qdr:m', 'qdr:m3', 'qdr:y'] },
-                  limit: { type: 'integer', default: 30 },
-                  query: { type: 'string', description: 'Tùy chọn: truyền thẳng câu Google X-Ray tự viết' }
+                  role: { type: 'string', example: 'PHP Developer, Backend Developer', description: 'Vị trí / Ngành nghề (cách nhau dấu phẩy)' },
+                  skills: { type: 'string', example: 'Laravel', description: 'Kỹ năng bắt buộc' },
+                  location: { type: 'string', example: 'Vietnam', description: 'Khu vực (Vietnam, Ho Chi Minh, Ha Noi...)' },
+                  type: { type: 'string', enum: ['pdf', 'gdrive', 'linkedin', 'github'], default: 'pdf', description: 'Loại hồ sơ muốn tìm' },
+                  level: { type: 'string', enum: ['', 'intern', 'fresher', 'junior', 'middle', 'senior', 'lead'], description: 'Cấp bậc (tùy chọn)' },
+                  timeRange: { type: 'string', enum: ['', 'qdr:d', 'qdr:w', 'qdr:m', 'qdr:m3', 'qdr:y'], default: '', description: 'Lọc thời gian Google (để trống = mọi thời điểm)' },
+                  exclude: { type: 'string', example: 'intern, freelance', description: 'Từ khóa loại trừ (tùy chọn)' },
+                  limit: { type: 'integer', default: 20, description: 'Số lượng CV sạch muốn gom' },
+                  query: { type: 'string', description: 'Tùy chọn nâng cao: truyền thẳng câu Google X-Ray tự viết (sẽ bỏ qua role/skills)' }
                 }
+              },
+              example: {
+                role: 'PHP Developer, Backend Developer',
+                skills: 'Laravel',
+                location: 'Vietnam',
+                type: 'pdf',
+                timeRange: '',
+                limit: 20
               }
             }
           }
         },
-        responses: { 201: { description: 'Job đã vào hàng đợi' } }
+        responses: {
+          201: {
+            description: 'Job đã vào hàng đợi thành công',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    ok: { type: 'boolean', example: true },
+                    job: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string', format: 'uuid' },
+                        status: { type: 'string', enum: ['queued', 'running', 'paused_captcha', 'done', 'stopped', 'failed'] },
+                        query: { type: 'string' },
+                        targetLimit: { type: 'integer' },
+                        totalFound: { type: 'integer' }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          400: { description: 'Thiếu role hoặc query' },
+          401: { description: 'Thiếu hoặc sai x-api-key' }
+        }
       },
       get: {
         tags: ['Jobs (Chrome Worker)'],
         summary: 'Danh sách các job quét gần đây',
         security: [{ ApiKeyAuth: [] }],
-        responses: { 200: { description: 'Danh sách job' } }
+        parameters: [
+          { name: 'limit', in: 'query', schema: { type: 'integer', default: 30, minimum: 1, maximum: 100 } }
+        ],
+        responses: { 200: { description: 'Danh sách job tóm tắt' } }
       }
     },
     '/api/jobs/{id}': {
       get: {
         tags: ['Jobs (Chrome Worker)'],
-        summary: 'Xem chi tiết tiến trình, log & danh sách CV đã quét của 1 job',
+        summary: 'Lấy tiến trình, nhật ký & toàn bộ danh sách CV sạch của 1 job',
+        description: 'Gọi lặp lại mỗi 3–5 giây cho tới khi `job.status === "done"`. Danh sách CV sạch nằm trong `job.results` (gồm tên, link PDF, Email, SĐT, thời gian đăng/cập nhật, kỹ năng).',
         security: [{ ApiKeyAuth: [] }],
-        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-        responses: { 200: { description: 'Chi tiết job & kết quả CV' }, 404: { description: 'Không tìm thấy' } }
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'ID của job trả về từ POST /api/jobs' }],
+        responses: {
+          200: {
+            description: 'Chi tiết job & mảng kết quả CV sạch',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    ok: { type: 'boolean', example: true },
+                    job: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string' },
+                        status: { type: 'string', example: 'done' },
+                        currentPage: { type: 'integer', example: 3 },
+                        totalFound: { type: 'integer', example: 20 },
+                        targetLimit: { type: 'integer', example: 20 },
+                        logs: { type: 'array', items: { type: 'string' } },
+                        results: { type: 'array', items: { $ref: '#/components/schemas/Candidate' } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          404: { description: 'Không tìm thấy job' }
+        }
       }
     },
     '/api/jobs/{id}/stop': {
       post: {
         tags: ['Jobs (Chrome Worker)'],
-        summary: 'Dừng job đang chạy từ xa qua API',
+        summary: 'Dừng job đang chạy từ xa qua API (Chrome Worker sẽ tự đóng tab)',
         security: [{ ApiKeyAuth: [] }],
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-        responses: { 200: { description: 'Đã dừng job' } }
+        responses: { 200: { description: 'Đã gửi lệnh dừng job' }, 404: { description: 'Không tìm thấy job' } }
       }
     },
     '/api/admin/cache/clear': {

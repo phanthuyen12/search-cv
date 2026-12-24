@@ -58,6 +58,13 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function closeScanTab(tabId) {
+  if (!tabId) return;
+  try {
+    await chrome.tabs.remove(tabId);
+  } catch (_) {}
+}
+
 function waitForTabLoad(tabId, timeoutMs = 20000) {
   return new Promise((resolve) => {
     let done = false;
@@ -207,7 +214,8 @@ async function runScanLoop() {
     if (st.status !== 'running') break;
     if (st.collected.length >= st.targetLimit) {
       await addLog(`Hoàn tất: đã gom đủ ${st.collected.length}/${st.targetLimit} CV.`);
-      await setState({ status: 'idle' });
+      await closeScanTab(st.tabId);
+      await setState({ status: 'idle', tabId: null, activeJobId: null });
       break;
     }
 
@@ -219,7 +227,8 @@ async function runScanLoop() {
       extracted = await extractFromTab(st.tabId);
     } catch (err) {
       await addLog(`Lỗi đọc tab (${err.message}). Đã dừng.`);
-      await setState({ status: 'idle' });
+      await closeScanTab(st.tabId);
+      await setState({ status: 'idle', tabId: null, activeJobId: null });
       break;
     }
 
@@ -298,20 +307,23 @@ async function runScanLoop() {
       });
       if (prog?.status === 'stopped') {
         await addLog('Job đã bị dừng từ API.');
-        await setState({ status: 'idle', activeJobId: null });
+        await closeScanTab(st.tabId);
+        await setState({ status: 'idle', tabId: null, activeJobId: null });
         break;
       }
     }
 
     if (updatedCollected.length >= st.targetLimit) {
       await addLog(`Hoàn tất: đã gom đủ ${updatedCollected.length}/${st.targetLimit} CV.`);
-      await setState({ status: 'idle', activeJobId: null });
+      await closeScanTab(st.tabId);
+      await setState({ status: 'idle', tabId: null, activeJobId: null });
       break;
     }
 
     if (!extracted?.nextUrl) {
       await addLog('Đã hết trang kết quả Google.');
-      await setState({ status: 'idle', activeJobId: null });
+      await closeScanTab(st.tabId);
+      await setState({ status: 'idle', tabId: null, activeJobId: null });
       break;
     }
 
@@ -330,7 +342,8 @@ async function runScanLoop() {
       await sleep(1200);
     } catch (err) {
       await addLog(`Không thể chuyển trang (${err.message}). Đã dừng.`);
-      await setState({ status: 'idle' });
+      await closeScanTab(latest.tabId);
+      await setState({ status: 'idle', tabId: null, activeJobId: null });
       break;
     }
   }
@@ -375,8 +388,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({ ok: true });
     } else if (msg.type === 'STOP_SCAN') {
       stopRequested = true;
-      await setState({ status: 'idle' });
-      await addLog('Đã dừng theo yêu cầu.');
+      const st = await getState();
+      await closeScanTab(st.tabId);
+      if (st.activeJobId) {
+        await reportJobProgress(st.apiUrl, st.apiKey, st.activeJobId, {
+          status: 'stopped',
+          log: 'Đã dừng từ Extension'
+        });
+      }
+      await setState({ status: 'idle', tabId: null, activeJobId: null });
+      await addLog('Đã dừng theo yêu cầu và đóng tab quét.');
       sendResponse({ ok: true });
     } else if (msg.type === 'CLEAR_LOGS') {
       await setState({ logs: [] });

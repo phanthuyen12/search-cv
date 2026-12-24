@@ -67,9 +67,7 @@ function buildQueryFromCriteria() {
   if (level && LEVEL_QUERY_MAP[level]) parts.push(LEVEL_QUERY_MAP[level]);
   skills.forEach((s) => parts.push(`"${s}"`));
   if (type === 'pdf') {
-    parts.push('("CV" OR "Resume" OR "Curriculum Vitae")');
     parts.push('filetype:pdf');
-    parts.push('-"khóa luận" -"luận văn" -"company profile" -"credentials" -"hồ sơ năng lực"');
   }
   if (loc) parts.push(`"${loc}"`);
   excludes.forEach((ex) => parts.push(`-"${ex.replace(/"/g, '')}"`));
