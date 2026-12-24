@@ -177,7 +177,7 @@ async function pollForServerJob() {
 
     const job = data.job;
     const tbsParam = job.timeRange ? `&tbs=${encodeURIComponent(job.timeRange)}` : '';
-    const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(job.query)}${tbsParam}`;
+    const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(job.query)}&hl=en&gl=vn${tbsParam}`;
     const tab = await chrome.tabs.create({ url: searchUrl, active: false });
 
     await setState({
@@ -225,6 +225,14 @@ async function runScanLoop() {
     let extracted;
     try {
       extracted = await extractFromTab(st.tabId);
+      // If page 1 returns 0 items (no CAPTCHA), reload once — Google sometimes populates results on 2nd load
+      if (!extracted?.captcha && pageNum === 1 && (extracted?.items || []).length === 0) {
+        await addLog('Trang 1 chưa hiện kết quả, tự động tải lại 1 lần...');
+        await chrome.tabs.reload(st.tabId);
+        await waitForTabLoad(st.tabId);
+        await sleep(1400);
+        extracted = await extractFromTab(st.tabId);
+      }
     } catch (err) {
       await addLog(`Lỗi đọc tab (${err.message}). Đã dừng.`);
       await closeScanTab(st.tabId);
@@ -354,7 +362,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === 'START_SCAN') {
       const { query, timeRange = '', targetLimit, delaySec, apiUrl, apiKey } = msg.payload;
       const tbsParam = timeRange ? `&tbs=${encodeURIComponent(timeRange)}` : '';
-      const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}${tbsParam}`;
+      const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=en&gl=vn${tbsParam}`;
       // Open Google scan tab in background so user stays on the full-page Admin Dashboard
       const tab = await chrome.tabs.create({ url: searchUrl, active: false });
 
