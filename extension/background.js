@@ -177,7 +177,7 @@ async function pollForServerJob() {
 
     const job = data.job;
     const tbsParam = job.timeRange ? `&tbs=${encodeURIComponent(job.timeRange)}` : '';
-    const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(job.query)}&hl=vi${tbsParam}`;
+    const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(job.query)}${tbsParam}`;
     const tab = await chrome.tabs.create({ url: searchUrl, active: false });
 
     await setState({
@@ -354,7 +354,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === 'START_SCAN') {
       const { query, timeRange = '', targetLimit, delaySec, apiUrl, apiKey } = msg.payload;
       const tbsParam = timeRange ? `&tbs=${encodeURIComponent(timeRange)}` : '';
-      const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=vi${tbsParam}`;
+      const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}${tbsParam}`;
       // Open Google scan tab in background so user stays on the full-page Admin Dashboard
       const tab = await chrome.tabs.create({ url: searchUrl, active: false });
 
